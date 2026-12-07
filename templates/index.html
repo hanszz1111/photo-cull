@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 智能筛图工具 v2.0</title>
+<link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+
+<!-- ====== Header ====== -->
+<header class="header">
+  <div class="logo">
+    <svg width="28" height="28" viewBox="0 0 28 28"><rect x="2" y="2" width="24" height="24" rx="6" fill="none" stroke="#a78bfa" stroke-width="1.5"/><circle cx="10" cy="10" r="3" fill="#a78bfa" opacity="0.6"/><circle cx="18" cy="10" r="2" fill="#818cf8" opacity="0.5"/><rect x="8" y="16" width="12" height="6" rx="3" fill="none" stroke="#c4b5fd" stroke-width="1"/></svg>
+    <span>AI 智能筛图</span>
+    <span class="version">v2.0</span>
+  </div>
+  <div class="header-center" id="headerCenter">
+    <span id="headerTitle" class="header-title"></span>
+    <span id="folderLabel" class="folder-label">未选择文件夹</span>
+  </div>
+  <div class="header-actions" id="headerActions">
+    <button class="btn btn-sm btn-ghost" onclick="switchView('workbench')" id="btnBack" style="display:none">← 返回</button>
+    <button class="btn btn-sm btn-primary" onclick="switchView('export')" id="btnGoExport" style="display:none">📦 导出</button>
+  </div>
+</header>
+
+<!-- ====== View 1: Import ====== -->
+<div class="view" id="viewImport">
+  <div class="import-center">
+    <div class="import-icon">
+      <svg width="80" height="80" viewBox="0 0 28 28"><rect x="2" y="2" width="24" height="24" rx="6" fill="none" stroke="#a78bfa" stroke-width="1.5"/><circle cx="10" cy="10" r="3" fill="#a78bfa" opacity="0.6"/><circle cx="18" cy="10" r="2" fill="#818cf8" opacity="0.5"/><rect x="8" y="16" width="12" height="6" rx="3" fill="none" stroke="#c4b5fd" stroke-width="1"/></svg>
+    </div>
+    <h1 class="import-title">AI 智能筛图工具</h1>
+    <p class="import-subtitle">一键分析照片质量，智能分类保留与废弃</p>
+
+    <div class="drop-zone" id="dropZone" onclick="selectFolder()">
+      <div class="drop-icon">📁</div>
+      <div class="drop-text">拖拽文件夹到此处 或 点击选择</div>
+      <div class="drop-hint">使用 Windows 原生对话框，精准选择</div>
+    </div>
+
+    <div class="import-buttons">
+      <button class="btn btn-primary btn-lg" onclick="selectFolder()">📁 选择文件夹</button>
+      <button class="btn btn-ghost btn-lg" onclick="selectFiles()">📷 选择多个文件</button>
+    </div>
+
+    <div class="strictness-selector">
+      <span class="strictness-label">严苛程度：</span>
+      <label class="strictness-option"><input type="radio" name="strictness" value="strict" onchange="setStrictness('strict')"> 严格</label>
+      <label class="strictness-option"><input type="radio" name="strictness" value="normal" checked onchange="setStrictness('normal')"> 正常</label>
+      <label class="strictness-option"><input type="radio" name="strictness" value="lenient" onchange="setStrictness('lenient')"> 宽松</label>
+    </div>
+    <div class="strictness-selector">
+      <label class="strictness-label" for="shootProfile">拍摄类型：</label>
+      <select id="shootProfile" class="profile-select" onchange="setProfile(this.value)">
+        <option value="general">通用</option>
+        <option value="portrait">人像</option>
+        <option value="event">活动 / 婚礼</option>
+        <option value="wildlife">动物 / 飞鸟</option>
+      </select>
+      <span class="drop-hint">用于调整连拍分组策略</span>
+    </div>
+    <div class="strictness-selector cull-options">
+      <label class="strictness-label" for="blurSensitivity">模糊检测：</label>
+      <select id="blurSensitivity" class="profile-select" onchange="setCullOption('blur_sensitivity', this.value)">
+        <option value="low">宽容</option><option value="normal" selected>标准</option><option value="high">严格</option>
+      </select>
+      <label class="strictness-label" for="duplicateSensitivity">相似分组：</label>
+      <select id="duplicateSensitivity" class="profile-select" onchange="setCullOption('duplicate_sensitivity', this.value)">
+        <option value="low">少分组</option><option value="normal" selected>标准</option><option value="high">多分组</option>
+      </select>
+      <label class="strictness-option"><input id="detectClosedEyes" type="checkbox" checked onchange="setCullOption('detect_closed_eyes', this.checked)"> 检测闭眼</label>
+    </div>
+
+    <div class="format-badges">
+      <span class="format-badge">JPG</span><span class="format-badge">PNG</span><span class="format-badge">TIFF</span>
+      <span class="format-badge">RAW</span><span class="format-badge">ARW</span><span class="format-badge">NEF</span>
+      <span class="format-badge">CR2</span><span class="format-badge">DNG</span><span class="format-badge">HEIC</span>
+    </div>
+    <p class="import-footer">支持 Sony / Nikon / Canon / Fuji 等各品牌 RAW 格式</p>
+  </div>
+</div>
+
+<!-- ====== View 2: Workbench (Dashboard) ====== -->
+<div class="view" id="viewWorkbench">
+  <div class="workbench-center">
+    <h2 class="workbench-title">📸 AI 筛图工作台</h2>
+
+    <!-- 当前项目 -->
+    <div class="wb-project-card" id="wbCurrentProject">
+      <div class="wb-project-header">
+        <span class="wb-project-icon">📁</span>
+        <div class="wb-project-info">
+          <div class="wb-project-name" id="wbProjectName">未选择文件夹</div>
+          <div class="wb-project-path" id="wbProjectPath"></div>
+        </div>
+      </div>
+      <div class="wb-project-stats" id="wbProjectStats" style="display:none">
+        <div class="wb-stat"><span class="wb-stat-num a" id="wbStatA">0</span>A 精选</div>
+        <div class="wb-stat"><span class="wb-stat-num b" id="wbStatB">0</span>B 良好</div>
+        <div class="wb-stat"><span class="wb-stat-num c" id="wbStatC">0</span>C 存疑</div>
+        <div class="wb-stat"><span class="wb-stat-num d" id="wbStatD">0</span>D 废片</div>
+        <div class="wb-stat"><span class="wb-stat-num" id="wbStatTotal">0</span>总计</div>
+      </div>
+      <div class="wb-project-actions">
+        <button class="btn btn-primary" onclick="selectFolder()">📁 选择文件夹</button>
+        <button class="btn btn-ghost" onclick="resumeLastJob()">继续上次分析</button>
+        <button class="btn btn-start" id="wbBtnStart" style="display:none" onclick="startAnalyze()">🚀 开始分析</button>
+        <button class="btn btn-success" id="wbBtnContinue" style="display:none" onclick="switchView('review')">👁️ 继续筛图</button>
+        <button class="btn btn-ghost" id="wbBtnReanalyze" style="display:none" onclick="startAnalyze()">🔄 重新分析</button>
+        <button class="btn btn-ghost" id="wbBtnSave" style="display:none" onclick="projectSave()">💾 保存项目</button>
+      </div>
+    </div>
+
+    <!-- 历史项目 -->
+    <div class="wb-project-card" id="wbHistoryCard" style="display:none">
+      <div class="wb-project-header">
+        <span class="wb-project-icon">📚</span>
+        <div class="wb-project-info">
+          <div class="wb-project-name">历史项目</div>
+          <div class="wb-project-path">之前保存的分析结果</div>
+        </div>
+      </div>
+      <div class="wb-history-list" id="wbHistoryList"></div>
+    </div>
+
+    <!-- 快捷操作 -->
+    <div class="wb-quick-actions">
+      <div class="wb-action-card" onclick="selectFolder()">
+        <span class="wb-action-icon">📂</span>
+        <span class="wb-action-label">导入新照片</span>
+      </div>
+      <div class="wb-action-card" id="wbActionExport" style="display:none" onclick="switchView('export')">
+        <span class="wb-action-icon">📦</span>
+        <span class="wb-action-label">导出结果</span>
+      </div>
+      <div class="wb-action-card" id="wbActionReport" style="display:none" onclick="showProjectReport()">
+        <span class="wb-action-icon">📊</span>
+        <span class="wb-action-label">查看报告</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ====== View 3: Analyzing ====== -->
+<div class="view" id="viewAnalyzing">
+  <div class="analyze-center">
+    <div class="progress-ring-container">
+      <svg class="progress-ring" viewBox="0 0 160 160">
+        <defs>
+          <linearGradient id="ringGradient" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#a78bfa"/>
+            <stop offset="100%" stop-color="#818cf8"/>
+          </linearGradient>
+        </defs>
+        <circle class="progress-ring-bg" cx="80" cy="80" r="70"/>
+        <circle class="progress-ring-fill" id="progressRing" cx="80" cy="80" r="70"/>
+      </svg>
+      <div class="progress-ring-text">
+        <span id="progressPct">0%</span>
+        <span class="progress-ring-sub" id="progressCount">0 / 0</span>
+      </div>
+    </div>
+    <div class="analyze-filename" id="analyzeFilename">准备分析...</div>
+    <div class="analyze-stats" id="analyzeLiveStats">
+      <div class="analyze-stat a"><span class="as-num" id="liveA">0</span>A</div>
+      <div class="analyze-stat b"><span class="as-num" id="liveB">0</span>B</div>
+      <div class="analyze-stat c"><span class="as-num" id="liveC">0</span>C</div>
+      <div class="analyze-stat d"><span class="as-num" id="liveD">0</span>D</div>
+    </div>
+    <button class="btn btn-ghost" onclick="cancelAnalyze()" id="btnCancelAnalyze" style="display:none">取消分析</button>
+  </div>
+</div>
+
+<!-- ====== View 3: Review Workspace ====== -->
+<div class="view" id="viewReview">
+  <div class="review-topbar" id="reviewTopbar">
+    <span class="topbar-folder" id="topbarFolder" title="">📁 未选择</span>
+    <span class="topbar-count">📷 <b id="statCount">0</b> 张</span>
+    <span class="topbar-size" id="topbarSize">0 MB</span>
+    <span class="topbar-progress">已查看 <b id="reviewedCount">0</b>/<b id="totalCount">0</b></span>
+    <div class="topbar-actions">
+      <button class="btn btn-sm btn-ghost" onclick="autoSelectBurstBest()">🏆 同组最佳</button>
+      <button class="btn btn-sm btn-primary" onclick="startAnalyze()">🔄 重分析</button>
+      <button class="btn btn-sm btn-success" onclick="switchView('export')">📦 导出</button>
+    </div>
+  </div>
+
+  <div class="review-body">
+    <div class="review-sidebar" id="reviewSidebar">
+      <div class="sidebar-section">
+        <div class="sidebar-title">📊 等级分布</div>
+        <div class="sidebar-stats" id="sidebarStats">
+          <div class="sidebar-stat" data-grade="A"><span class="ss-dot a"></span>A 级 <b id="sideStatA">0</b></div>
+          <div class="sidebar-stat" data-grade="B"><span class="ss-dot b"></span>B 级 <b id="sideStatB">0</b></div>
+          <div class="sidebar-stat" data-grade="C"><span class="ss-dot c"></span>C 级 <b id="sideStatC">0</b></div>
+          <div class="sidebar-stat" data-grade="D"><span class="ss-dot d"></span>D 级 <b id="sideStatD">0</b></div>
+        </div>
+      </div>
+      <div class="sidebar-section">
+        <div class="sidebar-title">🔍 快速筛选</div>
+        <div class="sidebar-filters" id="sidebarFilters">
+          <span class="filter-chip active" data-filter="all">📷 全部</span>
+          <span class="filter-chip" data-filter="A">⭐ A 级</span>
+          <span class="filter-chip" data-filter="B">✅ B 级</span>
+          <span class="filter-chip" data-filter="C">⚠️ C 级</span>
+          <span class="filter-chip" data-filter="D">❌ D 级</span>
+          <span class="filter-chip" data-filter="face">👤 有人脸</span>
+          <span class="filter-chip" data-filter="portrait">🧑 人像</span>
+          <span class="filter-chip" data-filter="landscape">🏔️ 风景</span>
+          <span class="filter-chip" data-filter="blur">💨 模糊</span>
+          <span class="filter-chip" data-filter="closed_eye">😑 闭眼</span>
+          <span class="filter-chip" data-filter="overexposed">☀️ 过曝</span>
+          <span class="filter-chip" data-filter="underexposed">🌑 欠曝</span>
+          <span class="filter-chip" data-filter="empty">🏜️ 空镜</span>
+          <span class="filter-chip" data-filter="burst">📸 同组</span>
+          <span class="filter-chip" data-filter="manual">✏️ 已修改</span>
+        </div>
+      </div>
+      <div class="sidebar-section">
+        <div class="sidebar-title">🏷️ 缺陷分类</div>
+        <div class="sidebar-filters" id="sidebarCatFilters">
+          <span class="filter-chip" data-filter="cat_selected">⭐ 精选</span>
+          <span class="filter-chip" data-filter="cat_poor">🟡 较差</span>
+          <span class="filter-chip" data-filter="cat_blurred">🔴 模糊</span>
+          <span class="filter-chip" data-filter="cat_closed_eyes">🔴 闭眼</span>
+          <span class="filter-chip" data-filter="cat_overexposed">🟠 过曝</span>
+          <span class="filter-chip" data-filter="cat_underexposed">🟣 欠曝</span>
+          <span class="filter-chip" data-filter="cat_duplicates">🔵 重复</span>
+          <span class="filter-chip" data-filter="cat_empty">🔷 空镜</span>
+          <span class="filter-chip" data-filter="cat_waste">⛔ 废片</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="review-grid-wrap">
+      <div class="review-grid" id="reviewGrid"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ====== Fullscreen Preview Overlay ====== -->
+<div class="preview-overlay" id="previewOverlay" style="display:none">
+  <div class="preview-topbar">
+    <span class="preview-counter" id="previewCounter">0 / 0</span>
+    <span class="preview-filename" id="previewFilename"></span>
+    <button class="preview-btn-icon" id="previewBtnClose" title="关闭 (Esc)">✕</button>
+  </div>
+  <div class="preview-body">
+    <div class="preview-image-container" id="previewImageContainer">
+      <div class="preview-loading" id="previewLoading">加载中...</div>
+      <img id="previewMainImage" alt="" draggable="false" />
+      <canvas id="previewFaceCanvas" class="preview-face-canvas"></canvas>
+    </div>
+    <div class="preview-burst-panel" id="previewBurstPanel" style="display:none">
+      <div class="burst-panel-header">📸 同组对比</div>
+      <div class="burst-panel-list" id="previewBurstList"></div>
+    </div>
+  </div>
+  <div class="preview-bottombar">
+    <div class="preview-nav">
+      <button class="preview-btn" id="previewBtnPrev" title="上一张 (←)">◀</button>
+      <span class="preview-pos" id="previewPos">0 / 0</span>
+      <button class="preview-btn" id="previewBtnNext" title="下一张 (→)">▶</button>
+    </div>
+    <div class="preview-grades" id="previewGrades">
+      <button class="preview-grade-btn A" id="previewGradeA" title="A 优秀 (1)">A</button>
+      <button class="preview-grade-btn B" id="previewGradeB" title="B 良好 (2)">B</button>
+      <button class="preview-grade-btn C" id="previewGradeC" title="C 一般 (3)">C</button>
+      <button class="preview-grade-btn D" id="previewGradeD" title="D 废片 (4)">D</button>
+    </div>
+    <div class="preview-keep">
+      <button class="preview-btn preview-btn-keep" id="previewBtnKeep">✓ 保留 (P)</button>
+      <button class="preview-btn preview-btn-discard" id="previewBtnDiscard">✗ 丢弃 (X)</button>
+    </div>
+    <div class="preview-tags">
+      <button class="preview-tag-btn" id="previewTagBlink" title="闭眼 (6)">😑 闭眼</button>
+      <button class="preview-tag-btn" id="previewTagOver" title="过曝 (7)">☀️ 过曝</button>
+      <button class="preview-tag-btn" id="previewTagBlur" title="模糊 (8)">💨 模糊</button>
+      <button class="preview-tag-btn" id="previewTagEmpty" title="空镜 (9)">🏜️ 空镜</button>
+    </div>
+  </div>
+</div>
+
+<!-- ====== View 4: Export ====== -->
+<div class="view" id="viewExport">
+  <div class="export-center">
+    <h2 class="export-title">📦 导出筛选结果</h2>
+    <div class="export-summary">
+      <div class="export-card keep">
+        <div class="export-card-num" id="exportKept">0</div>
+        <div class="export-card-label">保留照片</div>
+        <div class="export-card-detail" id="exportKeptDetail"></div>
+      </div>
+      <div class="export-card discard">
+        <div class="export-card-num" id="exportDiscarded">0</div>
+        <div class="export-card-label">废弃照片</div>
+        <div class="export-card-detail" id="exportDiscardedDetail"></div>
+      </div>
+      <div class="export-card manual">
+        <div class="export-card-num" id="exportManual">0</div>
+        <div class="export-card-label">人工修改</div>
+        <div class="export-card-detail">手动调整了AI判定</div>
+      </div>
+    </div>
+    <div class="export-actions">
+      <div class="export-action-group">
+        <div class="export-action-title">RAW 评分旁车文件</div>
+        <button class="btn btn-primary" onclick="executeAction('xmp')">导出 XMP</button>
+        <div class="export-action-hint">原片不修改，已有 XMP 跳过。编辑器是否自动读取取决于其格式和设置。</div>
+      </div>
+      <div class="export-action-group">
+        <div class="export-action-title">📁 按保留/废弃分类</div>
+        <div class="export-action-btns">
+          <button class="btn btn-success" onclick="executeAction('copy')">📋 拷贝到子文件夹</button>
+          <button class="btn btn-warning" onclick="executeAction('move')">📦 移动到子文件夹</button>
+        </div>
+        <div class="export-action-hint">保留(A/B) → 精选/ &nbsp;|&nbsp; 废弃(C/D) → 废片/</div>
+      </div>
+      <div class="export-action-group">
+        <div class="export-action-title">🏷️ 按等级分文件夹整理</div>
+        <div class="export-action-btns">
+          <button class="btn btn-primary" onclick="executeAction('organize_copy')">📋 按等级拷贝</button>
+          <button class="btn btn-ghost" onclick="executeAction('organize_move')">📦 按等级移动</button>
+        </div>
+        <div class="export-action-hint">创建 A/B/C/D 四个子文件夹，照片按等级分类移入</div>
+      </div>
+    </div>
+    <button class="btn btn-ghost" onclick="switchView('review')" style="margin-top:16px">← 返回工作台继续筛选</button>
+  </div>
+</div>
+
+<!-- ====== Drag Overlay ====== -->
+<div class="drag-overlay" id="dragOverlay">
+  <div class="drag-overlay-icon">📁</div>
+  <div class="drag-overlay-text">拖放到此处添加照片</div>
+  <div class="drag-overlay-hint">支持文件夹或多个文件</div>
+</div>
+
+<!-- ====== Scripts ====== -->
+<script src="/static/js/app.js"></script>
+</body>
+</html>
