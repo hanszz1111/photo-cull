@@ -666,6 +666,7 @@ function getEffectiveAction(r) {
 
 // ====== Shared Filter Logic ======
 function hasClosedEye(r) {
+    if (r.faces?.some(f => f.portrait_eye_state)) return (r.technical_category || r.category) === 'closed_eyes';
     const faces = r.faces || [];
     for (const f of faces) {
         if (f.ocec_is_closed) return true;
@@ -702,6 +703,8 @@ function getFilteredResults() {
         filtered = filtered.filter(r => r.subject_focus?.evidence === 'eye' && getFocusStatus(r) === 'sharp');
     } else if (f === 'closed_eye') {
         filtered = filtered.filter(hasClosedEye);
+    } else if (f === 'eyes_review') {
+        filtered = filtered.filter(r => (r.technical_category || r.category) === 'closed_eyes_review');
     } else if (f === 'dark') {
         filtered = filtered.filter(r => (r.brightness || 128) < 15 || (r.brightness || 128) > 245);
     } else if (f === 'underexposed') {
@@ -1802,10 +1805,11 @@ function updatePreviewUI(r) {
         : status === 'review' ? '对焦待复核'
         : status === 'unknown' ? (focus.source === 'none' ? '未定位主体' : '对焦证据不足')
         : status === 'sharp' ? '主体清晰' : '';
-    const label = hasWildlifeFocus(r) ? wildlifeLabel[status] : subjectLabel;
+    const eyesReview = (r.technical_category || r.category) === 'closed_eyes_review';
+    const label = eyesReview ? '眼睛开合待复核' : hasWildlifeFocus(r) ? wildlifeLabel[status] : subjectLabel;
     tag.hidden = !label;
     tag.textContent = label;
-    tag.dataset.status = status;
+    tag.dataset.status = eyesReview ? 'review' : status;
     const region = focus?.regions?.[0]?.measured_on;
     tag.title = {eyes: '基于主脸眼区', face: '基于主脸区域', animal: '基于动物主体区域',
                  person: '基于人物主体区域', eye: '方框标出眼部检测区域',
@@ -2249,8 +2253,9 @@ function autoSelectBurstBest() {
     if (!state.results.length) return showToast('请先分析照片');
     let applied = 0;
     for (const r of state.results) {
+        const review = r.action === 'keep' && ['focus_review', 'closed_eyes_review'].includes(r.category);
         if (r.burst_group_id && !r.burst_group_best && r.burst_group_kind !== 'similar'
-            && !state.manualOverrides[r.file] && r.category !== 'focus_review') {
+            && !state.manualOverrides[r.file] && !review) {
             state.manualOverrides[r.file] = { grade: r.grade, action: 'discard', reason: '同组相似' };
             applied++;
         }

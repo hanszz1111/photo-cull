@@ -1,5 +1,13 @@
 # 同类项目对标与升级记录
 
+## 人像定位、开合与对焦
+
+已验证该项目使用的眼部 MobileNet 输出类别顺序缺少可核验元数据。CEW 固定随机样本中，旧判法把 120 张睁眼样本中的 62 张标为闭眼；直接交换类别仍会标错 33 张。MediaPipe 的双侧闭眼系数加像素坐标眼纵横比的原型在同一批睁眼样本中给出 106 张通过、14 张复核，闭眼硬拒为 0。120 张闭眼样本中，51 张命中闭眼、64 张复核、2 张通过、3 张漏定位。这是预裁切数据上的组件对照。
+
+[OpenCV YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) 在人像整图漏检时提供脸框，再由 [MediaPipe Face Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker) 在最多四个候选脸框上补关键点。对照样片中，4 个小脸变体由此恢复检测；没有经过整组婚礼照片的召回率评测。检测后，开合由两路证据判断，对焦由解码图的眼区真实像素测量。
+
+在当前机器单张公开样片的 36 次组件微测中，旧关键点加双眼 MobileNet 约 11.4 ms，新关键点含开合系数约 8.6 ms。YuNet 加裁切复查的困难帧约 17–23 ms。耗时不包含完整照片解码、美学评分和批量调度。
+
 ## 飞鸟与野生动物模式
 
 | 项目 | 借鉴与取舍 |

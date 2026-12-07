@@ -79,16 +79,16 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(rows[1]["burst_group_best"])
         self.assertEqual(rows[2]["action"], "keep")
 
-    def test_burst_does_not_discard_a_focus_review(self):
-        rows = [dict(file="a1.jpg", phash="00", grade="B", category="selected",
-                     action="keep"),
-                dict(file="a2.jpg", phash="00", grade="C", category="focus_review",
-                     action="keep")]
-        self.burst_function()(rows)
-        classify = source_function("analyzer.py", "classify_categories_batch", "PhotoAnalyzer")
-        classify(None, rows)
-        self.assertFalse(rows[1]["burst_group_best"])
-        self.assertEqual((rows[1]["category"], rows[1]["action"]), ("focus_review", "keep"))
+    def test_burst_does_not_discard_pending_focus_or_eye_review(self):
+        for category in ("focus_review", "closed_eyes_review"):
+            with self.subTest(category=category):
+                rows = [dict(file="a1.jpg", phash="00", grade="B", category="selected", action="keep"),
+                        dict(file="a2.jpg", phash="00", grade="C", category=category, action="keep")]
+                self.burst_function()(rows)
+                classify = source_function("analyzer.py", "classify_categories_batch", "PhotoAnalyzer")
+                classify(None, rows)
+                self.assertFalse(rows[1]["burst_group_best"])
+                self.assertEqual((rows[1]["category"], rows[1]["action"]), (category, "keep"))
 
     def test_burst_does_not_chain_incompatible_frames(self):
         rows = [dict(file=f"a{i}.jpg", phash=f"{value:016x}", grade="B", category="selected",

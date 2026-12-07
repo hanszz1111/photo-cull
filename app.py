@@ -19,7 +19,7 @@ def _get_base_dir():
 
 
 sys.path.insert(0, _get_base_dir())
-from analyzer import PhotoAnalyzer, SUPPORTED_EXTS, RAW_EXTS, deduplicate_raw_jpg, hamming_distance
+from analyzer import FaceAI, PhotoAnalyzer, SUPPORTED_EXTS, RAW_EXTS, deduplicate_raw_jpg, hamming_distance
 from workflow import read_job, save_job, export_sidecars, iter_analysis_jobs
 from wildlife_focus import WILDLIFE_PROFILES
 
@@ -28,7 +28,7 @@ app = Flask(__name__,
             static_folder=os.path.join(_get_base_dir(), 'static'))
 analyzer = PhotoAnalyzer()
 
-_ANALYSIS_CACHE_VERSION = "2026.12.07-v8"
+_ANALYSIS_CACHE_VERSION = "2026.12.07-v9"
 _JOB_PATH = Path(_get_base_dir()) / "projects" / "jobs" / "latest.json"
 _job_lock = threading.Lock()
 _ANALYSIS_CACHE_DB = Path(_get_base_dir()) / "projects" / "analysis_cache.sqlite3"
@@ -400,6 +400,8 @@ def _run_analysis(files, strictness, profile="general", options=None):
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         model_version = analyzer.wildlife_focus.cache_variant(profile) if profile in WILDLIFE_PROFILES else ""
+        if profile == "portrait":
+            model_version = FaceAI.portrait_model_key()
         jobs = iter_analysis_jobs(executor, files, _analyze_cached, f"{strictness}:{profile}:{model_version}",
                                   workers, _analysis_cancel_event)
         for completed, (idx, path, future) in enumerate(jobs, 1):
@@ -951,8 +953,8 @@ def detect_burst_groups(results, time_gap_seconds=2, profile="general", sensitiv
                 r["reasons"] = reasons
             else:
                 r = results[orig_idx]
-                if r.get("category") == "focus_review":
-                    continue  # 对焦不明确的连拍成员仍待人工决定。
+                if r.get("action") == "keep" and r.get("category") in ("focus_review", "closed_eyes_review"):
+                    continue
                 r["grade"] = "C" if r.get("grade") not in ("D",) else "D"
                 r["action"] = "discard"
                 reasons = r.get("reasons", [])

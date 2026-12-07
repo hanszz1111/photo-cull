@@ -8,6 +8,7 @@ v3.0 改进：
 import os, sys
 import math
 import threading
+from types import SimpleNamespace
 from pathlib import Path
 from datetime import datetime
 import numpy as np
@@ -17,6 +18,7 @@ from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python.vision import FaceLandmarker, FaceLandmarkerOptions
 from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTaskRunningMode
 from subject_focus import classify_subject_focus, measure_subject_focus
+from install_portrait_model import MODEL_DIR as PORTRAIT_MODEL_DIR, MODEL_FILENAME as PORTRAIT_MODEL_FILENAME
 from wildlife_focus import WILDLIFE_PROFILES, WildlifeFocus, classify_wildlife_focus
 
 
@@ -430,6 +432,9 @@ class FaceAI:
     _initialized = False
     _last_landmarks = None
     _lock = threading.Lock()
+    _yunet = None
+    _yunet_key = None
+    _portrait_roi = None
 
     # MediaPipe 眼部特征点索引（与旧版 FaceMesh 模型一致）
     _LEFT_EYE = (33, 133)
@@ -455,12 +460,13 @@ class FaceAI:
             running_mode=VisionTaskRunningMode.IMAGE,
             num_faces=15,
             min_face_detection_confidence=0.5,
+            output_face_blendshapes=True,
         )
         cls._landmarker = FaceLandmarker.create_from_options(options)
         cls._initialized = True
 
     @classmethod
-    def detect_faces(cls, image):
+    def detect_faces(cls, image, *, blink_scores=None):
         """使用 MediaPipe Face Landmarker 检测人脸。
         返回 (faces, landmarks_dict) 元组。
         faces: [(x, y, w, h, confidence), ...]
@@ -493,9 +499,107 @@ class FaceAI:
                     )
                     faces.append((*rect, 0.92))
                     cls._last_landmarks[len(faces) - 1] = (rect, landmarks)
+                    if blink_scores is not None and face_idx < len(result.face_blendshapes):
+                        fields = result.face_blendshapes[face_idx]
+                        blink_scores[rect] = {field.category_name: field.score for field in fields
+                                              if field.category_name in ("eyeBlinkLeft", "eyeBlinkRight")}
 
             # 返回线程安全的本地副本
             return faces, dict(cls._last_landmarks)
+
+    @staticmethod
+    def portrait_eye_state(landmarks, blink_scores, width, height):
+        """Check that blink scores and observable eyelid geometry support the same state."""
+        if not landmarks or len(landmarks) <= 387 or len(blink_scores) != 2:
+            return "unknown"
+        ears, eye_widths = [], []
+        def distance(a, b):
+            return math.hypot((landmarks[a].x - landmarks[b].x) * width,
+                              (landmarks[a].y - landmarks[b].y) * height)
+
+        for corners, lids in (
+            ((33, 133), ((160, 144), (158, 153))),
+            ((362, 263), ((385, 380), (387, 373))),
+        ):
+            eye_width = distance(*corners)
+            if eye_width < 12 or any(not (0 <= landmarks[i].x < 1 and 0 <= landmarks[i].y < 1)
+                                    for i in corners):
+                return "unknown"
+            eye_widths.append(eye_width)
+            ears.append(sum(distance(*pair) for pair in lids) / (2 * eye_width))
+        if min(eye_widths) < .55 * max(eye_widths):
+            return "unknown"
+        blink = tuple(blink_scores.values())
+        if min(blink) >= .60 and max(ears) <= .16:
+            return "closed"
+        if max(blink) < .45 and min(ears) >= .16:
+            return "open"
+        return "review"
+
+    @staticmethod
+    def portrait_model_key():
+        try:
+            stat = (PORTRAIT_MODEL_DIR / PORTRAIT_MODEL_FILENAME).stat()
+            return stat.st_size, stat.st_mtime_ns
+        except OSError:
+            return None
+
+    @classmethod
+    def recover_portrait_faces(cls, image, marks, blink_scores):
+        """Recover missed small faces by rerunning the landmark model on bounded crops."""
+        key = cls.portrait_model_key()
+        if key is None:
+            return []
+        h, w = image.shape[:2]
+        ratio = min(1, 960 / max(h, w))
+        view = cv2.resize(image, (round(w * ratio), round(h * ratio))) if ratio < 1 else image
+        with cls._lock:
+            if cls._yunet_key != key:
+                cls._yunet_key = key
+                try:
+                    cls._yunet = cv2.FaceDetectorYN.create(
+                        str(PORTRAIT_MODEL_DIR / PORTRAIT_MODEL_FILENAME), "", (320, 320), .75)
+                except cv2.error:
+                    cls._yunet = None
+            if cls._yunet is None:
+                return []
+            cls._yunet.setInputSize((view.shape[1], view.shape[0]))
+            try:
+                _, detections = cls._yunet.detect(view)
+            except cv2.error:
+                return []
+            if detections is None:
+                return []
+            if cls._portrait_roi is None:
+                cls._portrait_roi = FaceLandmarker.create_from_options(FaceLandmarkerOptions(
+                    base_options=BaseOptions(model_asset_path=str(_get_base_dir() / "face_landmarker.task")),
+                    running_mode=VisionTaskRunningMode.IMAGE, num_faces=1, output_face_blendshapes=True))
+            recovered = []
+            for row in sorted(detections, key=lambda item: item[2] * item[3] * item[-1], reverse=True)[:4]:
+                x, y, bw, bh = row[:4] / ratio
+                pad = .42 * max(bw, bh)
+                x0, y0 = max(0, int(x - pad)), max(0, int(y - pad))
+                x1, y1 = min(w, int(x + bw + pad)), min(h, int(y + bh + pad))
+                if min(x1 - x0, y1 - y0) < 24:
+                    continue
+                crop = cv2.resize(image[y0:y1, x0:x1], (256, 256))
+                rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                touchup = cls._portrait_roi.detect(MpImage(image_format=ImageFormat.SRGB, data=rgb))
+                if not touchup.face_landmarks:
+                    continue
+                points = [SimpleNamespace(x=(x0 + point.x * (x1 - x0)) / w,
+                                          y=(y0 + point.y * (y1 - y0)) / h)
+                          for point in touchup.face_landmarks[0]]
+                xa, ya = max(0, round(x)), max(0, round(y))
+                rect = (xa, ya, min(w, round(x+bw)) - xa, min(h, round(y+bh)) - ya)
+                if min(rect[2:]) < 12:
+                    continue
+                recovered.append((*rect, float(row[-1])))
+                marks[rect] = points
+                if touchup.face_blendshapes:
+                    blink_scores[rect] = {field.category_name: field.score for field in touchup.face_blendshapes[0]
+                                          if field.category_name in ("eyeBlinkLeft", "eyeBlinkRight")}
+            return recovered
 
     @classmethod
     def estimate_eye_state(cls, image, face_rect, ocec_result=None, landmarks_dict=None):
@@ -1135,7 +1239,7 @@ class PhotoAnalyzer:
             data = np.fromfile(str(path), dtype=np.uint8)
             flag = cv2.IMREAD_COLOR
             # JPEG 支持在解码阶段原生降采样；避免先解码 24MP/60MP 再缩小。
-            if p.suffix.lower() in (".jpg", ".jpeg") and self.profile not in WILDLIFE_PROFILES:
+            if p.suffix.lower() in (".jpg", ".jpeg") and self.profile not in ("portrait", *WILDLIFE_PROFILES):
                 try:
                     from PIL import Image
                     with Image.open(str(p)) as header:
@@ -1156,7 +1260,7 @@ class PhotoAnalyzer:
         import rawpy
         try:
             with rawpy.imread(str(path)) as raw:
-                if self.profile in WILDLIFE_PROFILES:
+                if self.profile in ("portrait", *WILDLIFE_PROFILES):
                     rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8,
                                           no_auto_bright=True)
                     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -1213,7 +1317,12 @@ class PhotoAnalyzer:
         # 保留同一尺度的全图清晰度供场景评分，主体另行测量。
         sharpness = round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 2)
         wildlife = self.profile in WILDLIFE_PROFILES
-        faces, _landmarks = ([], {}) if wildlife else self._face_ai.detect_faces(img_small)
+        portrait = self.profile == "portrait"
+        blink_scores = {} if portrait else None
+        faces, _landmarks = ([], {}) if wildlife else self._face_ai.detect_faces(img_small, blink_scores=blink_scores)
+        landmarks_by_rect = dict(_landmarks.values())
+        if portrait and not faces:
+            faces = self._face_ai.recover_portrait_faces(img_small, landmarks_by_rect, blink_scores)
 
         # ---- 动物检测 ----
         all_detections = self._animal_detector.detect(img_small, min_conf=.28 if self.profile == "bird" else .45)
@@ -1241,21 +1350,23 @@ class PhotoAnalyzer:
         # ---- 人脸分析 ----
         face_results = []
         for (fx, fy, fw, fh, fconf) in faces:
-            fq = self._face_ai.face_quality(img_small, (fx, fy, fw, fh))
+            rect = (fx, fy, fw, fh)
+            fq = self._face_ai.face_quality(img_small, rect)
+            landmarks = landmarks_by_rect.get(rect)
 
             # OCEC 闭眼检测（当 landmarks 可用时）
             ocec_result = None
-            if self._eye_detector.available:
-                for _sr, _lm in _landmarks.values():
-                    if (abs(_sr[0] - fx) < 8 and abs(_sr[1] - fy) < 8):
-                        ocec_result = self._eye_detector.score_both_eyes(
-                            img_small, _lm, img_small.shape[1], img_small.shape[0],
-                            closed_th=self.th.get("eye_closed_th", 0.5))
-                        break
-
-            _, eye_score = self._face_ai.estimate_eye_state(
-                img_small, (fx, fy, fw, fh),
-                ocec_result=ocec_result, landmarks_dict=_landmarks)
+            if portrait:
+                state = self._face_ai.portrait_eye_state(
+                    landmarks, blink_scores.get(rect, {}), w, h)
+                eye_score = {"open": 100, "closed": 0}.get(state, 50)
+            else:
+                if self._eye_detector.available and landmarks:
+                    ocec_result = self._eye_detector.score_both_eyes(
+                        img_small, landmarks, gray.shape[1], gray.shape[0],
+                        closed_th=self.th.get("eye_closed_th", 0.5))
+                _, eye_score = self._face_ai.estimate_eye_state(
+                    img_small, rect, ocec_result=ocec_result, landmarks_dict=_landmarks)
 
             face_entry = {
                 "x": fx, "y": fy, "w": fw, "h": fh,
@@ -1263,6 +1374,8 @@ class PhotoAnalyzer:
                 **fq,
                 "eye_score": eye_score,
             }
+            if portrait:
+                face_entry["portrait_eye_state"] = state
             if ocec_result is not None:
                 face_entry["ocec_is_closed"] = ocec_result.get("is_closed", False)
                 face_entry["ocec_open_score"] = ocec_result.get("overall_open_score", eye_score)
@@ -1298,23 +1411,22 @@ class PhotoAnalyzer:
                 img, gray.shape, animal_results)
         else:
             subject_focus = measure_subject_focus(
-                gray, face_results, {rect: points for rect, points in _landmarks.values()},
-                animal_results, persons)
+                gray, face_results, landmarks_by_rect,
+                [] if portrait else animal_results, [] if portrait else persons,
+                eye_image=img if portrait else None)
 
         # ---- 鸟类飞行检测 ----
         bird_flight = self._detect_bird_flight(img_small, animal_results)
 
         # ---- 人像专项评分（v4.0）----
         portrait_score = None
-        if faces and _landmarks:
+        if faces and landmarks_by_rect:
             # 取最大人脸 + 其 landmarks
             main_face = max(faces, key=lambda f: f[2] * f[3])
             main_rect = main_face[:4]
-            for stored_rect, landmarks in _landmarks.values():
-                if (abs(stored_rect[0] - main_rect[0]) < 8
-                        and abs(stored_rect[1] - main_rect[1]) < 8):
-                    portrait_score = PortraitScorer.score(img_small, main_rect, landmarks)
-                    break
+            landmarks = landmarks_by_rect.get(main_rect)
+            if landmarks:
+                portrait_score = PortraitScorer.score(img_small, main_rect, landmarks)
 
         # ---- 方案 C: 升级构图评分 ----
         comp_score = self._composition_score(img_small, faces, gray)
@@ -2238,23 +2350,40 @@ class PhotoAnalyzer:
         if focus_status == "blurred":
             return ("blurred", None)
 
+        if self.profile == "portrait" and not faces:
+            return ("focus_review", None)
+
+        portrait = self.profile == "portrait"
+        if portrait:
+            main = max(faces, key=lambda f: f.get("w", 0) * f.get("h", 0))
+
         # ---- 2. closed_eyes（闭眼 → 废片）----
         # v8.0: 降低门槛 — OCEC 判定闭眼即命中，不要求 high consensus
-        if not wildlife and self.options.get("detect_closed_eyes", True):
+        if portrait and self.options.get("detect_closed_eyes", True):
+            state = main.get("portrait_eye_state")
+            if state == "closed" and focus_status == "sharp":
+                return ("closed_eyes", None)
+            if state in ("closed", "review", "unknown"):
+                return ("closed_eyes_review", None)
+        elif not wildlife and self.options.get("detect_closed_eyes", True):
             for f in faces:
                 if f.get("ocec_is_closed") or f.get("eye_score", 100) < th.get("face_eye_severe", 8):
                     return ("closed_eyes", None)
 
         # ---- 3. severe overexposed（严重过曝 → 废片）----
         bright_ratio = result.get("bright_ratio", 0)
-        if not wildlife and (bright_ratio > th["highlight_clip_th"]
+        if portrait and main.get("face_brightness", 128) >= 247:
+            return ("severe_overexposed", None)
+        if not portrait and not wildlife and (bright_ratio > th["highlight_clip_th"]
                 or (exp.get("verdict") == "overexposed"
                     and exp.get("severity") == "severe")):
             return ("severe_overexposed", None)
 
         # ---- 4. severe underexposed（死黑 → 废片）----
         dark_ratio = result.get("dark_ratio", 0)
-        if not wildlife and (dark_ratio > th["shadow_clip_th"]
+        if portrait and main.get("face_brightness", 128) <= 12:
+            return ("severe_underexposed", None)
+        if not portrait and not wildlife and (dark_ratio > th["shadow_clip_th"]
                 or (exp.get("verdict") == "underexposed"
                     and exp.get("severity") == "severe")):
             return ("severe_underexposed", None)
@@ -2265,13 +2394,13 @@ class PhotoAnalyzer:
             return ("focus_review", None)
 
         # ---- 5. overexposed（过曝 → C 级）----
-        if (result["brightness"] > th["bright_flag"]
+        if not portrait and (result["brightness"] > th["bright_flag"]
                 or (exp.get("verdict") == "overexposed"
                     and exp.get("severity") == "moderate")):
             return ("overexposed", None)
 
         # ---- 6. underexposed（欠曝 → C 级）----
-        if (result["brightness"] < th["dark_flag"]
+        if not portrait and (result["brightness"] < th["dark_flag"]
                 or (exp.get("verdict") == "underexposed"
                     and exp.get("severity") == "moderate")):
             return ("underexposed", None)
@@ -2317,6 +2446,9 @@ class PhotoAnalyzer:
             return {"grade": "D", "action": "discard",
                     "reasons": [reason], "category": category, "stars": stars}
         if category == "focus_review":
+            if self.profile == "portrait" and not result.get("faces"):
+                return {"grade": "C", "action": "keep", "reasons": ["未定位人脸，需复核"],
+                        "category": category, "stars": stars}
             if self.profile in WILDLIFE_PROFILES:
                 reason = {"no_subject": "未定位动物", "model_missing": "缺少对焦模型",
                           "small_subject": "主体过小", "no_landmarks": "眼部证据不足"}.get(
@@ -2328,10 +2460,13 @@ class PhotoAnalyzer:
         if category == "closed_eyes":
             # 群像或活动现场的闭眼判断更容易受小脸、侧脸影响，进入复核而非硬删。
             if self.profile == "event" or result.get("face_count", 0) > 1:
-                return {"grade": "C", "action": "discard",
+                return {"grade": "C", "action": "keep" if self.profile == "portrait" else "discard",
                         "reasons": ["疑似闭眼（需复核）"], "category": "closed_eyes_review", "stars": stars}
             return {"grade": "D", "action": "discard",
                     "reasons": ["闭眼"], "category": category, "stars": stars}
+        if category == "closed_eyes_review":
+            return {"grade": "C", "action": "keep", "reasons": ["主脸眼睛开合待复核"],
+                    "category": category, "stars": stars}
         if category == "severe_overexposed":
             return {"grade": "D", "action": "discard",
                     "reasons": ["严重过曝（死白）"], "category": category, "stars": stars}
@@ -2414,7 +2549,8 @@ class PhotoAnalyzer:
         """
         for r in results:
             if (r.get("burst_group_id") and not r.get("burst_group_best")
-                    and r.get("burst_group_kind") != "similar" and r.get("category") != "focus_review"):
+                    and r.get("burst_group_kind") != "similar"
+                    and not (r.get("action") == "keep" and r.get("category") in ("focus_review", "closed_eyes_review"))):
                 r["technical_category"] = r.get("category", "selected")
                 r["category"] = "duplicates"
                 r["stars"] = None

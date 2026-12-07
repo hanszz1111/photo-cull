@@ -9,11 +9,15 @@ echo   ============================================
 echo.
 echo   🚀 正在启动服务...
 echo.
-echo   浏览器会自动打开: http://127.0.0.1:8765
+echo   程序将在桌面窗口中打开
 echo   按 Ctrl+C 停止服务
 echo   ============================================
 echo.
 
-timeout /t 1 /nobreak >nul
-C:\Users\yh\miniconda3\envs\photo-cull\python.exe "%~dp0desktop_app.py"
+if not exist "%~dp0venv\Scripts\python.exe" (
+    echo 请按 README.md 的 Windows 安装步骤创建 venv。
+    pause
+    exit /b 1
+)
+"%~dp0venv\Scripts\python.exe" "%~dp0desktop_app.py"
 pause

@@ -1,4 +1,5 @@
 import unittest
+import math
 from types import SimpleNamespace
 
 try:
@@ -57,6 +58,28 @@ class SubjectFocusTests(unittest.TestCase):
             points[b] = SimpleNamespace(x=(x + 32) / 700, y=y / 500)
         measurement = self.measure(self.patch, landmarks={(210, 120, 220, 200): points})
         self.assertEqual(measurement["regions"][0]["measured_on"], "eyes")
+
+    def test_portrait_blink_needs_both_eyelids_and_blendshapes(self):
+        eye_state = source_function("analyzer.py", "portrait_eye_state", "FaceAI", math=math)
+        points = [SimpleNamespace(x=0, y=0) for _ in range(478)]
+        for corners, lid, left in (((33, 133), (160, 144, 158, 153), .2),
+                                   ((362, 263), (385, 380, 387, 373), .55)):
+            points[corners[0]], points[corners[1]] = SimpleNamespace(x=left, y=.4), SimpleNamespace(x=left+.1, y=.4)
+            for i, d in zip(lid, (-.025, .025, -.025, .025)):
+                points[i] = SimpleNamespace(x=left+.05, y=.4+d)
+        self.assertEqual(eye_state(points, {"a": .72, "b": .76}, 600, 300), "review")
+        self.assertEqual(eye_state(points, {"a": .08, "b": .09}, 600, 300), "open")
+        for i in (160, 144, 158, 153, 385, 380, 387, 373):
+            points[i].y = .4
+        self.assertEqual(eye_state(points, {"a": .72, "b": .76}, 600, 300), "closed")
+
+    def test_portrait_closed_eye_hard_reject_requires_sharp_subject(self):
+        category = source_function("analyzer.py", "_compute_category", "PhotoAnalyzer",
+                                   WILDLIFE_PROFILES=WILDLIFE_PROFILES)
+        analyzer = SimpleNamespace(profile="portrait", options={"detect_closed_eyes": True}, th={})
+        row = dict(faces=[dict(w=100, h=100, portrait_eye_state="closed")])
+        self.assertEqual(category(analyzer, row, {"status": "sharp"})[0], "closed_eyes")
+        self.assertEqual(category(analyzer, row, {"status": "unknown"})[0], "closed_eyes_review")
 
     def test_small_and_low_texture_subjects_are_unknown(self):
         flat = np.full(self.patch.shape, 120, dtype=np.uint8)

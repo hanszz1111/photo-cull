@@ -57,7 +57,7 @@ def _eye_patches(landmarks, frame_width, frame_height):
             yield round((ax + bx) / 2) - half, round((ay + by) / 2) - half, half * 2, half * 2
 
 
-def measure_subject_focus(gray, faces, landmarks, animals, persons):
+def measure_subject_focus(gray, faces, landmarks, animals, persons, *, eye_image=None):
     """Measure main faces or detected subjects."""
     height, width = gray.shape
     if faces:
@@ -77,16 +77,23 @@ def measure_subject_focus(gray, faces, landmarks, animals, persons):
     if source == "face":
         main.extend(row for row in candidates[1:6] if row["w"] * row["h"] >= .6 * top["w"] * top["h"])
     regions = []
+    eye_h, eye_w = eye_image.shape[:2] if eye_image is not None else (height, width)
     for row in main:
         rect = _rect(row)
         _, _, w, h = rect
         primary = _measure(gray, _inset(rect, .16 if source == "face" else .23),
                            28 if source == "face" else 42)
         eye_scores = []
-        if source == "face" and min(w, h) >= 42:
+        if source == "face" and min(w * eye_w / width, h * eye_h / height) >= 42:
             marks = landmarks.get(rect)
-            for patch in _eye_patches(marks, width, height):
-                score = _measure(gray, patch, 22)
+            for patch in _eye_patches(marks, eye_w, eye_h):
+                if eye_image is None:
+                    score = _measure(gray, patch, 22)
+                else:
+                    x, y, pw, ph = patch
+                    crop = eye_image[max(y, 0):max(y + ph, 0), max(x, 0):max(x + pw, 0)]
+                    score = _measure(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY),
+                                     (0, 0, crop.shape[1], crop.shape[0]), 22) if crop.size else None
                 if score is not None:
                     eye_scores.append(score)
         witnesses = []
