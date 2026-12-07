@@ -57,6 +57,39 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(winner["grade"], "C")
         self.assertEqual(winner["action"], "discard")
 
+    def test_burst_uses_comparable_subject_detail_before_global_scores(self):
+        rows = [dict(file=f"a{i}.jpg", phash="00", grade="B", category="selected",
+                     ai_score=100 - i * 25, faces=[dict(face_sharpness=350 - i * 100)],
+                     action="keep", subject_focus=dict(source="face", detail_ratio=ratio,
+                                                       regions=[dict(measured_on="eyes")]))
+                for i, ratio in enumerate((1.9, 2.3))]
+        self.burst_function()(rows)
+        self.assertTrue(rows[1]["burst_group_best"])
+
+    def test_bird_burst_prefers_clearer_eye_over_aesthetic_score_and_unknown_frame(self):
+        rows = [dict(file=f"a{i}.jpg", phash="00", grade="B", category="selected",
+                     ai_score=95-i*15, action="keep",
+                     subject_focus=dict(source="bird", status="sharp", evidence="eye",
+                                        detail_ratio=ratio, regions=[dict(measured_on="eye")]))
+                for i, ratio in enumerate((1.9, 2.4))]
+        rows += [dict(file="a3.jpg", phash="00", grade="C", category="focus_review",
+                      ai_score=100, action="keep", subject_focus=dict(source="bird", status="unknown",
+                                                                     evidence="none", detail_ratio=None))]
+        self.burst_function()(rows, profile="bird")
+        self.assertTrue(rows[1]["burst_group_best"])
+        self.assertEqual(rows[2]["action"], "keep")
+
+    def test_burst_does_not_discard_a_focus_review(self):
+        rows = [dict(file="a1.jpg", phash="00", grade="B", category="selected",
+                     action="keep"),
+                dict(file="a2.jpg", phash="00", grade="C", category="focus_review",
+                     action="keep")]
+        self.burst_function()(rows)
+        classify = source_function("analyzer.py", "classify_categories_batch", "PhotoAnalyzer")
+        classify(None, rows)
+        self.assertFalse(rows[1]["burst_group_best"])
+        self.assertEqual((rows[1]["category"], rows[1]["action"]), ("focus_review", "keep"))
+
     def test_burst_does_not_chain_incompatible_frames(self):
         rows = [dict(file=f"a{i}.jpg", phash=f"{value:016x}", grade="B", category="selected",
                      action="keep") for i, value in enumerate((0, (1 << 12) - 1, (1 << 24) - 1), 1)]

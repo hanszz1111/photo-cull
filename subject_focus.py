@@ -1,0 +1,133 @@
+"""Bounded, contrast-aware focus measurements on detected subject regions."""
+import cv2
+import numpy as np
+
+
+def _measure(gray, rect, min_size):
+    """Measure fine detail relative to coarser edges, where texture is observable."""
+    x, y, w, h = rect
+    xa, ya = max(0, x), max(0, y)
+    xb, yb = min(gray.shape[1], x + w), min(gray.shape[0], y + h)
+    if min(xb - xa, yb - ya) < min_size:
+        return None
+    patch = gray[ya:yb, xa:xb]
+    scale = 192 / max(patch.shape)
+    if scale < 1:
+        patch = cv2.resize(patch, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    if min(patch.shape) < 16:
+        return None
+    patch = patch.astype(np.float32)
+    # Mild smoothing reduces the influence of sensor noise and JPEG ringing.
+    fine = cv2.GaussianBlur(patch, (0, 0), .75)
+    coarse = cv2.GaussianBlur(patch, (0, 0), 2.2)
+    gradients = []
+    for image in (fine, coarse):
+        gx = cv2.Sobel(image, cv2.CV_32F, 1, 0, scale=.125)
+        gy = cv2.Sobel(image, cv2.CV_32F, 0, 1, scale=.125)
+        gradients.append(cv2.magnitude(gx, gy))
+    f, c = (gradient[4:-4, 4:-4] for gradient in gradients)
+    edges = c >= 2.0
+    if np.count_nonzero(edges) < max(24, .018 * edges.size):
+        return None
+    if np.percentile(c[edges], 75) < 2.8:
+        return None
+    ratio = float(np.percentile(f[edges] / c[edges], 80))
+    return round(ratio, 3)
+
+
+def _rect(row):
+    return tuple(int(row[key]) for key in ("x", "y", "w", "h"))
+
+
+def _inset(rect, fraction):
+    x, y, w, h = rect
+    dx, dy = round(w * fraction), round(h * fraction)
+    return x + dx, y + dy, w - 2 * dx, h - 2 * dy
+
+
+def _eye_patches(landmarks, frame_width, frame_height):
+    if not landmarks or len(landmarks) <= 386:
+        return
+    for a, b in ((33, 133), (362, 263)):
+        ax, ay = landmarks[a].x * frame_width, landmarks[a].y * frame_height
+        bx, by = landmarks[b].x * frame_width, landmarks[b].y * frame_height
+        width = np.hypot(ax - bx, ay - by)
+        if width >= 22:
+            half = round(width * .72)
+            yield round((ax + bx) / 2) - half, round((ay + by) / 2) - half, half * 2, half * 2
+
+
+def measure_subject_focus(gray, faces, landmarks, animals, persons):
+    """Measure main faces or detected subjects."""
+    height, width = gray.shape
+    if faces:
+        candidates = sorted(faces, key=lambda row: row["w"] * row["h"], reverse=True)
+        source = "face"
+    else:
+        objects = animals + persons
+        candidates = sorted(objects,
+                            key=lambda row: row["w"] * row["h"] * row.get("confidence", 1), reverse=True)
+        source = "person" if candidates and candidates[0].get("is_person") else "animal"
+    if not candidates:
+        return {"source": "none", "regions": []}
+
+    top = candidates[0]
+    # Similar-sized faces represent a group. Tiny background faces cannot veto the frame.
+    main = [top]
+    if source == "face":
+        main.extend(row for row in candidates[1:6] if row["w"] * row["h"] >= .6 * top["w"] * top["h"])
+    regions = []
+    for row in main:
+        rect = _rect(row)
+        _, _, w, h = rect
+        primary = _measure(gray, _inset(rect, .16 if source == "face" else .23),
+                           28 if source == "face" else 42)
+        eye_scores = []
+        if source == "face" and min(w, h) >= 42:
+            marks = landmarks.get(rect)
+            for patch in _eye_patches(marks, width, height):
+                score = _measure(gray, patch, 22)
+                if score is not None:
+                    eye_scores.append(score)
+        witnesses = []
+        if source != "face" and min(w, h) >= 110:
+            ax, ay, aw, ah = _inset(rect, .22)
+            for col, line in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                tile = ax + col * (aw // 2), ay + line * (ah // 2), aw // 2, ah // 2
+                score = _measure(gray, tile, 28)
+                if score is not None:
+                    witnesses.append(score)
+        regions.append({
+            "detail_ratio": max(eye_scores) if eye_scores else primary,
+            "region_ratio": primary,
+            "measured_on": "eyes" if eye_scores else source,
+            "witnesses": witnesses,
+        })
+    return {"source": source, "regions": regions}
+
+
+def classify_subject_focus(measurement, sensitivity):
+    """Turn independent focus measurements into a conservative screening decision."""
+    regions = measurement.get("regions", [])
+    measured = [region for region in regions if region["detail_ratio"] is not None]
+    if not measured:
+        return {"status": "unknown", "detail_ratio": None}
+    soft, clear = {"low": (1.28, 1.55), "normal": (1.36, 1.65), "high": (1.48, 1.75)}.get(sensitivity, (1.36, 1.65))
+    signals = [region["detail_ratio"] for region in measured]
+    source = measurement["source"]
+
+    def confirms_blur(region):
+        if source == "face":
+            ratio = region["region_ratio"]
+            return ratio is not None and ratio <= soft
+        witnesses = region.get("witnesses", [])
+        return len(witnesses) >= 3 and max(witnesses) <= soft - .05
+
+    if (len(measured) == len(regions) and max(signals) <= soft
+            and all(confirms_blur(region) for region in measured)):
+        status = "blurred"
+    elif len(measured) == len(regions) and min(signals) >= clear:
+        status = "sharp"
+    else:
+        status = "review"
+    return {"status": status, "detail_ratio": round(float(np.median(signals)), 3)}

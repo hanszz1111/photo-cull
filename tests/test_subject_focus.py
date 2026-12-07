@@ -1,0 +1,105 @@
+import unittest
+from types import SimpleNamespace
+
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    cv2 = np = None
+
+if cv2 is not None:
+    from subject_focus import classify_subject_focus, measure_subject_focus
+    from wildlife_focus import WILDLIFE_PROFILES, classify_wildlife_focus
+
+from test_review_regressions import source_function
+
+
+@unittest.skipUnless(cv2 is not None, "OpenCV and NumPy required")
+class SubjectFocusTests(unittest.TestCase):
+    def setUp(self):
+        rng = np.random.default_rng(7)
+        self.gray = rng.integers(30, 220, (500, 700), dtype=np.uint8)
+        self.face = dict(x=210, y=120, w=220, h=200)
+        self.patch = np.full((200, 220), 100, dtype=np.uint8)
+        for _ in range(60):
+            x, y = map(int, rng.integers(0, 190, 2))
+            cv2.line(self.patch, (x, y), (x + 25, y + 9), int(rng.integers(30, 230)), 2)
+
+    def measure(self, patch, *, faces=None, landmarks=None, animals=None):
+        self.gray[120:320, 210:430] = patch
+        return measure_subject_focus(self.gray, [self.face] if faces is None else faces,
+                                     landmarks or {}, animals or [], [])
+
+    def test_sharp_background_does_not_hide_subject_blur(self):
+        sharp = self.measure(self.patch)
+        blurred = self.measure(cv2.GaussianBlur(self.patch, (0, 0), 4.5))
+        self.assertEqual(classify_subject_focus(sharp, "normal")["status"], "sharp")
+        self.assertEqual(classify_subject_focus(blurred, "normal")["status"], "blurred")
+
+    def test_blurry_background_and_small_face_do_not_veto_sharp_subject(self):
+        self.gray[:] = 128
+        small_face = dict(x=20, y=20, w=65, h=64)
+        measurement = self.measure(self.patch, faces=[small_face, self.face])
+        self.assertEqual(len(measurement["regions"]), 1)
+        self.assertEqual(classify_subject_focus(measurement, "normal")["status"], "sharp")
+
+    def test_similar_sized_faces_with_mixed_focus_require_review(self):
+        other = dict(x=20, y=120, w=170, h=195)
+        self.gray[120:315, 20:190] = cv2.GaussianBlur(self.patch[:195, :170], (0, 0), 4.5)
+        measurement = self.measure(self.patch, faces=[other, self.face])
+        self.assertEqual(len(measurement["regions"]), 2)
+        self.assertEqual(classify_subject_focus(measurement, "normal")["status"], "review")
+
+    def test_detected_eyes_are_measured_in_image_coordinates(self):
+        points = [SimpleNamespace(x=0, y=0) for _ in range(478)]
+        for a, b, x, y in ((33, 133, 258, 194), (362, 263, 323, 194)):
+            points[a] = SimpleNamespace(x=x / 700, y=y / 500)
+            points[b] = SimpleNamespace(x=(x + 32) / 700, y=y / 500)
+        measurement = self.measure(self.patch, landmarks={(210, 120, 220, 200): points})
+        self.assertEqual(measurement["regions"][0]["measured_on"], "eyes")
+
+    def test_small_and_low_texture_subjects_are_unknown(self):
+        flat = np.full(self.patch.shape, 120, dtype=np.uint8)
+        low_texture = self.measure(flat)
+        small = self.measure(self.patch, faces=[], animals=[dict(x=250, y=180, w=40, h=30)])
+        self.assertEqual(classify_subject_focus(low_texture, "high")["status"], "unknown")
+        self.assertEqual(classify_subject_focus(small, "high")["status"], "unknown")
+
+    def test_animal_blur_requires_multiple_regions_agreeing(self):
+        # Four textured tiles ensure the corroboration rule has observable edges.
+        tile = np.repeat(np.array([50, 55, 95, 160, 190, 180, 105, 70], dtype=np.uint8), 5)
+        texture = np.tile(np.resize(tile, 220), (200, 1))
+        blurred = cv2.GaussianBlur(texture, (0, 0), 5)
+        measurement = self.measure(blurred, faces=[], animals=[self.face])
+        self.assertEqual(classify_subject_focus(measurement, "normal")["status"], "blurred")
+        region = measurement["regions"][0]
+        region["witnesses"] = region["witnesses"][:1]
+        self.assertEqual(classify_subject_focus(measurement, "normal")["status"], "review")
+
+    def test_unlocated_animal_in_wildlife_mode_is_kept_for_review(self):
+        classify = source_function("analyzer.py", "classify", "PhotoAnalyzer",
+                                   classify_subject_focus=classify_subject_focus,
+                                   classify_wildlife_focus=classify_wildlife_focus,
+                                   WILDLIFE_PROFILES=WILDLIFE_PROFILES)
+        category = source_function("analyzer.py", "_compute_category", "PhotoAnalyzer",
+                                   WILDLIFE_PROFILES=WILDLIFE_PROFILES)
+        result = source_function("analyzer.py", "_classify_result", "PhotoAnalyzer",
+                                 WILDLIFE_PROFILES=WILDLIFE_PROFILES)
+        analyzer = SimpleNamespace(profile="wildlife", options={"detect_closed_eyes": False},
+                                   th=dict(highlight_clip_th=.65, shadow_clip_th=.65,
+                                           bright_flag=210, dark_flag=45))
+        analyzer._compute_category = lambda row, focus: category(analyzer, row, focus)
+        analyzer._classify_result = lambda row, focus: result(analyzer, row, focus)
+        decision = classify(analyzer, dict(sharpness=30, brightness=120, ai_score=60))
+        self.assertEqual((decision["grade"], decision["action"], decision["category"]),
+                         ("C", "keep", "focus_review"))
+        row = dict(sharpness=25, brightness=120, ai_score=20, bright_ratio=.80,
+                   subject_focus=dict(source="bird", regions=[
+                       dict(measured_on="eye", detail_ratio=2.3, region_ratio=2.4, confidence=.96)
+                   ]))
+        analyzer.profile = "bird"
+        analyzer.th.update(grade_a=56)
+        decision = classify(analyzer, row)
+        self.assertEqual((decision["grade"], decision["action"]), ("B", "keep"))
+        row["ai_score"] = 75
+        self.assertEqual(classify(analyzer, row)["grade"], "A")

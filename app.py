@@ -21,13 +21,14 @@ def _get_base_dir():
 sys.path.insert(0, _get_base_dir())
 from analyzer import PhotoAnalyzer, SUPPORTED_EXTS, RAW_EXTS, deduplicate_raw_jpg, hamming_distance
 from workflow import read_job, save_job, export_sidecars, iter_analysis_jobs
+from wildlife_focus import WILDLIFE_PROFILES
 
 app = Flask(__name__,
             template_folder=os.path.join(_get_base_dir(), 'templates'),
             static_folder=os.path.join(_get_base_dir(), 'static'))
 analyzer = PhotoAnalyzer()
 
-_ANALYSIS_CACHE_VERSION = "2026.12.07-v5"
+_ANALYSIS_CACHE_VERSION = "2026.12.07-v8"
 _JOB_PATH = Path(_get_base_dir()) / "projects" / "jobs" / "latest.json"
 _job_lock = threading.Lock()
 _ANALYSIS_CACHE_DB = Path(_get_base_dir()) / "projects" / "analysis_cache.sqlite3"
@@ -60,7 +61,7 @@ def _analysis_cache_connection():
 
 
 def _analyze_cached(filepath, cache_variant):
-    """复用不受筛选设置影响的底层测量结果。返回 (result, cache_hit)。"""
+    """按分析模式复用底层测量。返回 (result, cache_hit)。"""
     path = Path(filepath)
     stat = path.stat()
     conn = _analysis_cache_connection()
@@ -391,14 +392,15 @@ def _run_analysis(files, strictness, profile="general", options=None):
     results = []
     errors = []
     # 模型推理本身会使用多线程；过多 Python worker 反而造成内存和 CPU 抢占。
-    default_workers = min(4, max(1, os.cpu_count() or 1))
+    default_workers = min(2 if profile in WILDLIFE_PROFILES else 4, max(1, os.cpu_count() or 1))
     try:
         workers = max(1, min(8, int(os.environ.get("AI_CULL_WORKERS", default_workers))))
     except ValueError:
         workers = default_workers
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        jobs = iter_analysis_jobs(executor, files, _analyze_cached, strictness,
+        model_version = analyzer.wildlife_focus.cache_variant(profile) if profile in WILDLIFE_PROFILES else ""
+        jobs = iter_analysis_jobs(executor, files, _analyze_cached, f"{strictness}:{profile}:{model_version}",
                                   workers, _analysis_cancel_event)
         for completed, (idx, path, future) in enumerate(jobs, 1):
             fname = str(path)
@@ -487,7 +489,7 @@ def _start_analysis():
     folder = data.get("folder", current_folder)
     strictness = data.get("strictness", "normal")
     profile = data.get("profile", "general")
-    if profile not in ("general", "portrait", "event", "wildlife"):
+    if profile not in ("general", "portrait", "event", *WILDLIFE_PROFILES):
         profile = "general"
     options = data.get("options") or {}
 
@@ -840,7 +842,7 @@ def detect_burst_groups(results, time_gap_seconds=2, profile="general", sensitiv
         prefix, sequence = _filename_sequence_key(row["file"])
         entries.append((i, dt, directory, prefix, sequence, phash))
     entries.sort(key=lambda e: (e[1] is None, e[1] or datetime.max, e[2], e[3], e[4]))
-    profile_gap = {"event": 3.0, "wildlife": 1.5}.get(profile, time_gap_seconds)
+    profile_gap = {"event": 3.0, "wildlife": 1.5, "bird": 1.5}.get(profile, time_gap_seconds)
     close_hash, timed_hash = {
         "low": (5, 13), "normal": (8, 18), "high": (11, 23),
     }.get(sensitivity, (8, 18))
@@ -890,7 +892,13 @@ def detect_burst_groups(results, time_gap_seconds=2, profile="general", sensitiv
         member_indices = [entry[0] for entry in members]
         grp_results = [(idx, results[idx]) for idx in member_indices]
 
-        # v6.0: 智能最佳选择 — 睁眼 > 人脸质量 > 人脸数 > AI 分
+        comparable_focus = {
+            (r["subject_focus"]["source"], tuple(region["measured_on"] for region in r["subject_focus"]["regions"]))
+            for _, r in grp_results if r.get("subject_focus", {}).get("detail_ratio") is not None
+        }
+        use_focus = len(comparable_focus) == 1 and all(
+            r.get("subject_focus", {}).get("detail_ratio") is not None for _, r in grp_results)
+
         def _best_key(item):
             _idx, r = item
             faces = r.get("faces", [])
@@ -901,10 +909,16 @@ def detect_burst_groups(results, time_gap_seconds=2, profile="general", sensitiv
                 if f.get("ocec_is_closed") and f.get("ocec_consensus") == "high":
                     closed_penalty -= 1000
                 best_face_quality = max(best_face_quality, f.get("face_sharpness", 0))
+            focus = r.get("subject_focus", {})
+            wildlife = profile in ("wildlife", "bird")
+            verified_eye = wildlife and focus.get("evidence") == "eye" and focus.get("status") == "sharp"
             return (
                 r.get("grade") != "D",   # 先确保可用照片优于硬缺陷照片
+                verified_eye,
+                round(focus["detail_ratio"] * 10) if verified_eye else 0,
                 r.get("category") == "selected",
                 closed_penalty,           # 睁眼优先（0 > -1000）
+                round(r["subject_focus"]["detail_ratio"] * 5) if use_focus else 0,
                 best_face_quality,        # 最佳人脸清晰度
                 r.get("face_count", 0),   # 人脸数量
                 r.get("ai_score", 0),     # AI 总分
@@ -937,6 +951,8 @@ def detect_burst_groups(results, time_gap_seconds=2, profile="general", sensitiv
                 r["reasons"] = reasons
             else:
                 r = results[orig_idx]
+                if r.get("category") == "focus_review":
+                    continue  # 对焦不明确的连拍成员仍待人工决定。
                 r["grade"] = "C" if r.get("grade") not in ("D",) else "D"
                 r["action"] = "discard"
                 reasons = r.get("reasons", [])

@@ -16,6 +16,8 @@ from mediapipe import Image as MpImage, ImageFormat
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python.vision import FaceLandmarker, FaceLandmarkerOptions
 from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTaskRunningMode
+from subject_focus import classify_subject_focus, measure_subject_focus
+from wildlife_focus import WILDLIFE_PROFILES, WildlifeFocus, classify_wildlife_focus
 
 
 def _ensure_cuda_dlls():
@@ -62,7 +64,6 @@ STRICTNESS_PRESETS = {
         "face_eye_mild": 26, "face_eye_penalty_mild": 4,
         "comp_15": 72, "comp_10": 55,
         "blur_severe": 25, "blur_moderate": 45, "blur_mild": 72,
-        "face_blur_severe": 65, "animal_blur_severe": 65,
         "dark_flag": 10, "bright_flag": 246,
         "shadow_clip_th": 0.020, "highlight_clip_th": 0.020,
         "empty_edge_th": 0.04,
@@ -83,7 +84,6 @@ STRICTNESS_PRESETS = {
         "face_eye_mild": 30, "face_eye_penalty_mild": 5,
         "comp_15": 65, "comp_10": 45,
         "blur_severe": 20, "blur_moderate": 38, "blur_mild": 62,
-        "face_blur_severe": 55, "animal_blur_severe": 55,
         "dark_flag": 15, "bright_flag": 242,
         "shadow_clip_th": 0.020, "highlight_clip_th": 0.020,
         "empty_edge_th": 0.06,
@@ -104,7 +104,6 @@ STRICTNESS_PRESETS = {
         "face_eye_mild": 20, "face_eye_penalty_mild": 2,
         "comp_15": 58, "comp_10": 38,
         "blur_severe": 15, "blur_moderate": 30, "blur_mild": 50,
-        "face_blur_severe": 32, "animal_blur_severe": 32,
         "dark_flag": 5, "bright_flag": 252,
         "shadow_clip_th": 0.035, "highlight_clip_th": 0.035,
         "empty_edge_th": 0.02,
@@ -505,7 +504,7 @@ class FaceAI:
         返回 (ear_value, eye_open_score_0_100)。
         EAR > 0.22 = 眼睛睁开；EAR < 0.15 = 眼睛闭合。
         如果提供 ocec_result，按 70% OCEC + 30% EAR 融合。
-        如果找不到 landmarks 则回退到 Laplacian 方法。"""
+        如果找不到 landmarks 则用局部纹理估计开眼分数。第一项只表示 EAR。"""
         landmarks_entry = None
         src = landmarks_dict if landmarks_dict is not None else cls._last_landmarks or {}
         for idx, (stored_rect, _) in src.items():
@@ -517,11 +516,11 @@ class FaceAI:
                 break
 
         if landmarks_entry is None:
-            ear_val, ear_score = cls._estimate_eye_state_fallback(image, face_rect)
+            _, ear_score = cls._estimate_eye_state_fallback(image, face_rect)
             if ocec_result is not None:
                 ocec_score = ocec_result.get("overall_open_score", ear_score)
-                return ear_val, round(ocec_score * 0.7 + ear_score * 0.3, 1)
-            return ear_val, ear_score
+                return None, round(ocec_score * 0.7 + ear_score * 0.3, 1)
+            return None, ear_score
 
         _rect, landmarks = landmarks_entry
 
@@ -549,7 +548,7 @@ class FaceAI:
 
     @classmethod
     def _estimate_eye_state_fallback(cls, image, face_rect):
-        """回退方法：对眼部区域计算 Laplacian 方差（用于非 MediaPipe 人脸）。"""
+        """回退方法：对眼部区域计算 Laplacian 方差和纹理分数。"""
         x, y, w, h = face_rect
         eye_y1 = y + int(h * 0.15)
         eye_y2 = y + int(h * 0.45)
@@ -1097,6 +1096,7 @@ class PhotoAnalyzer:
         self._aesthetic = AestheticScorer()
         # 方案 D: 动物检测（模型文件不存在时静默回退）
         self._animal_detector = AnimalDetector()
+        self.wildlife_focus = WildlifeFocus(_create_ort_session)
         # 方案 E: OCEC 闭眼检测（模型文件不存在时静默回退）
         self._eye_detector = EyeClosedDetector()
 
@@ -1107,8 +1107,8 @@ class PhotoAnalyzer:
         self.th = STRICTNESS_PRESETS[level]
 
     def set_profile(self, profile):
-        """设置题材策略；题材只影响缺陷解释，不改变底层测量结果。"""
-        if profile not in ("general", "portrait", "event", "wildlife"):
+        """设置题材策略，影响主体定位和缺陷解释。"""
+        if profile not in ("general", "portrait", "event", *WILDLIFE_PROFILES):
             profile = "general"
         self.profile = profile
 
@@ -1135,7 +1135,7 @@ class PhotoAnalyzer:
             data = np.fromfile(str(path), dtype=np.uint8)
             flag = cv2.IMREAD_COLOR
             # JPEG 支持在解码阶段原生降采样；避免先解码 24MP/60MP 再缩小。
-            if p.suffix.lower() in (".jpg", ".jpeg"):
+            if p.suffix.lower() in (".jpg", ".jpeg") and self.profile not in WILDLIFE_PROFILES:
                 try:
                     from PIL import Image
                     with Image.open(str(p)) as header:
@@ -1156,6 +1156,10 @@ class PhotoAnalyzer:
         import rawpy
         try:
             with rawpy.imread(str(path)) as raw:
+                if self.profile in WILDLIFE_PROFILES:
+                    rgb = raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8,
+                                          no_auto_bright=True)
+                    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
                 try:
                     thumb = raw.extract_thumb()
                     if thumb.format == rawpy.ThumbFormat.JPEG:
@@ -1205,38 +1209,21 @@ class PhotoAnalyzer:
         else:
             img_small = img
 
-        # ---- 方案 A: ROI 加权清晰度 ----
         gray = cv2.cvtColor(img_small, cv2.COLOR_BGR2GRAY)
-        lap = cv2.Laplacian(gray, cv2.CV_64F)
-
-        # 先做人脸检测（为了 ROI 加权）
-        faces, _landmarks = self._face_ai.detect_faces(img_small)
+        # 保留同一尺度的全图清晰度供场景评分，主体另行测量。
+        sharpness = round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 2)
+        wildlife = self.profile in WILDLIFE_PROFILES
+        faces, _landmarks = ([], {}) if wildlife else self._face_ai.detect_faces(img_small)
 
         # ---- 动物检测 ----
-        all_detections = self._animal_detector.detect(img_small)
-        animals = [d for d in all_detections if not d.get("is_person")]
+        all_detections = self._animal_detector.detect(img_small, min_conf=.28 if self.profile == "bird" else .45)
+        birds_only = self.profile == "bird"
+        animals = [d for d in all_detections if not d.get("is_person")
+                   and (not birds_only or d["class_name"] == "bird")]
         persons = [d for d in all_detections if d.get("is_person")]
-
-        if faces:
-            # 构建人脸 mask，人脸区域权重 ×3.0，非人脸 ×0.5
-            fg_mask = np.zeros_like(gray, dtype=np.float32)
-            for (fx, fy, fw, fh, _) in faces:
-                x1, y1 = int(fx), int(fy)
-                x2, y2 = int(x1 + fw), int(y1 + fh)
-                x1, y1 = max(0, x1), max(0, y1)
-                x2, y2 = min(gray.shape[1], x2), min(gray.shape[0], y2)
-                fg_mask[y1:y2, x1:x2] = 1.0
-
-            # 高斯模糊 mask 让边界平滑
-            fg_mask = cv2.GaussianBlur(fg_mask, (31, 31), 15)
-            bg_mask = 1.0 - fg_mask
-
-            roi_lap_var = float(np.mean(np.abs(lap) * (fg_mask * 3.0 + bg_mask * 0.5)))
-            # 映射回 Laplacian 方差尺度（近似）
-            sharpness = round(roi_lap_var * 1.5, 2)
-        else:
-            lap = cv2.Laplacian(gray, cv2.CV_64F)
-            sharpness = round(lap.var(), 2)
+        if wildlife and not animals:
+            classes = {14: "bird"} if birds_only else YOLOv8Detector._ANIMAL_CLS
+            animals = self.wildlife_focus.detect_animals(img_small, classes)
 
         brightness = round(gray.mean(), 1)
         dark_ratio = round((gray < 10).sum() / gray.size, 4)
@@ -1266,7 +1253,7 @@ class PhotoAnalyzer:
                             closed_th=self.th.get("eye_closed_th", 0.5))
                         break
 
-            eye_var, eye_score = self._face_ai.estimate_eye_state(
+            _, eye_score = self._face_ai.estimate_eye_state(
                 img_small, (fx, fy, fw, fh),
                 ocec_result=ocec_result, landmarks_dict=_landmarks)
 
@@ -1274,7 +1261,6 @@ class PhotoAnalyzer:
                 "x": fx, "y": fy, "w": fw, "h": fh,
                 "confidence": round(fconf, 3),
                 **fq,
-                "eye_sharpness": eye_var,
                 "eye_score": eye_score,
             }
             if ocec_result is not None:
@@ -1302,10 +1288,18 @@ class PhotoAnalyzer:
                 "brightness": animal_bright,
                 "size_ratio": round(aw * ah / (img_small.shape[0] * img_small.shape[1]) * 100, 2),
             })
-            if a.get("class_name") == "bird":
+            if not wildlife and a.get("class_name") == "bird":
                 # 当前模型只定位鸟体，不把鸟体纹理误称为眼睛/头部评分。
                 animal_results[-1]["focus_assessable"] = min(aw, ah) >= 64
                 animal_results[-1]["eye_assessment"] = "unavailable"
+
+        if wildlife:
+            subject_focus = self.wildlife_focus.measure(
+                img, gray.shape, animal_results)
+        else:
+            subject_focus = measure_subject_focus(
+                gray, face_results, {rect: points for rect, points in _landmarks.values()},
+                animal_results, persons)
 
         # ---- 鸟类飞行检测 ----
         bird_flight = self._detect_bird_flight(img_small, animal_results)
@@ -1352,6 +1346,7 @@ class PhotoAnalyzer:
             "size": path.stat().st_size,
             "width": output_w, "height": output_h,
             "sharpness": sharpness,
+            "subject_focus": subject_focus,
             "max_local_sharpness": max_local_sharpness,
             "brightness": brightness,
             "dark_ratio": dark_ratio,
@@ -1920,7 +1915,7 @@ class PhotoAnalyzer:
         """v6.0 计算加权 AI 质量评分。
 
         改进点：
-          A1. ROI 加权清晰度已在 analyze() 中完成
+          A1. 全图清晰度供场景打分，主体对焦单独在 classify() 中判断
           A2. 软分类权重混合
           A3. 逆光保护已在曝光分析中完成
           A4. 自适应闭眼阈值（在 classify() 中）
@@ -2013,7 +2008,7 @@ class PhotoAnalyzer:
             else:
                 face_quality_raw = 10
 
-            # 2) 眼部状态分 (0-100): Laplacian → Open/Partial/Closed 映射
+            # 2) 眼睛开合分 (0-100) → Open/Partial/Closed
             if face_eye >= th.get("eye_open_th", 35):
                 eye_raw = 100
                 eye_state_label = "open"
@@ -2222,7 +2217,7 @@ class PhotoAnalyzer:
         else:
             return 1
 
-    def _compute_category(self, result):
+    def _compute_category(self, result, focus=None):
         """v8.0 缺陷优先级联级分类：闭眼/模糊/严重曝光 → 直接废片。
 
         优先级：blurred > closed_eyes > severe_overexposed > severe_underexposed
@@ -2238,29 +2233,36 @@ class PhotoAnalyzer:
         esc = result.get("empty_scene") or {}
 
         # ---- 1. blurred（主体模糊 → 废片）----
-        if self._is_subject_blurry(result):
+        focus_status = (focus or {}).get("status")
+        wildlife = self.profile in WILDLIFE_PROFILES
+        if focus_status == "blurred":
             return ("blurred", None)
 
         # ---- 2. closed_eyes（闭眼 → 废片）----
         # v8.0: 降低门槛 — OCEC 判定闭眼即命中，不要求 high consensus
-        if self.options.get("detect_closed_eyes", True):
+        if not wildlife and self.options.get("detect_closed_eyes", True):
             for f in faces:
                 if f.get("ocec_is_closed") or f.get("eye_score", 100) < th.get("face_eye_severe", 8):
                     return ("closed_eyes", None)
 
         # ---- 3. severe overexposed（严重过曝 → 废片）----
         bright_ratio = result.get("bright_ratio", 0)
-        if (bright_ratio > th["highlight_clip_th"]
+        if not wildlife and (bright_ratio > th["highlight_clip_th"]
                 or (exp.get("verdict") == "overexposed"
                     and exp.get("severity") == "severe")):
             return ("severe_overexposed", None)
 
         # ---- 4. severe underexposed（死黑 → 废片）----
         dark_ratio = result.get("dark_ratio", 0)
-        if (dark_ratio > th["shadow_clip_th"]
+        if not wildlife and (dark_ratio > th["shadow_clip_th"]
                 or (exp.get("verdict") == "underexposed"
                     and exp.get("severity") == "severe")):
             return ("severe_underexposed", None)
+
+        if wildlife:
+            if focus_status == "sharp":
+                return ("selected", 5 if focus["excellent"] and ai >= th["grade_a"] else 4)
+            return ("focus_review", None)
 
         # ---- 5. overexposed（过曝 → C 级）----
         if (result["brightness"] > th["bright_flag"]
@@ -2274,6 +2276,9 @@ class PhotoAnalyzer:
                     and exp.get("severity") == "moderate")):
             return ("underexposed", None)
 
+        if focus_status == "review" or (focus_status == "unknown" and focus["source"] != "none"):
+            return ("focus_review", None)
+
         # ---- 7. duplicates — 在 app.py 中后处理 ----
 
         # ---- 8. empty（空镜）----
@@ -2282,7 +2287,7 @@ class PhotoAnalyzer:
 
         # ---- 9. poor（整体质量较差 → C 级）----
         # 全局模糊、轻微欠曝/过曝、或 AI 评分低
-        if (result.get("sharpness", 999) < th["blur_mild"]
+        if ((focus_status != "sharp" and result.get("sharpness", 999) < th["blur_mild"])
                 or ai < th["grade_c"]):
             return ("poor", None)
 
@@ -2290,61 +2295,36 @@ class PhotoAnalyzer:
         stars = self._compute_stars(ai)
         return ("selected", stars)
 
-    # ---- 等级分类（方案 A: 自适应闭眼检测）----
-
-    def _is_subject_blurry(self, result):
-        """v5.0 硬模糊规则：检查主体（人脸/动物）是否严重模糊。
-
-        人脸清晰度使用 face_blur_severe 阈值（人脸区域 Laplacian 方差），
-        动物清晰度使用 animal_blur_severe 阈值（动物区域 Laplacian 方差）。
-        这些阈值与全局 blur_severe 不同，因为区域 Laplacian 天生比全图高。
-        """
-        th = self.th
-        ct_detail = result.get("content_type_detail") or {}
-        primary = ct_detail.get("primary")
-
-        if primary != "subject":
-            return False
-
-        blur_factor = {"low": 0.70, "normal": 1.0, "high": 1.30}.get(
-            self.options.get("blur_sensitivity"), 1.0)
-        for f in result.get("faces", []):
-            if f.get("face_sharpness", 999) < th.get("face_blur_severe", 80) * blur_factor:
-                return True
-
-        animal_threshold = th.get("animal_blur_severe", 80) * blur_factor
-        if self.profile == "wildlife":
-            # 飞鸟、奔跑动物常带有刻意运动模糊，只有更严重时才硬拒绝。
-            animal_threshold *= 0.65
-        for a in result.get("animals", []):
-            if a.get("class_name") == "bird" and not a.get("focus_assessable", True):
-                continue  # 小目标不足以可靠判断失焦，交由人工复核。
-            if a.get("sharpness", 999) < animal_threshold:
-                return True
-
-        return False
-
     def classify(self, result):
-        """v8.0 硬规则分类：缺陷直接判 D，不依赖 AI 分数。
+        """保留主体测量和筛选结论，供批处理、复核和导出使用。"""
+        measurement = result.get("subject_focus", {"source": "none", "regions": []})
+        sensitivity = self.options.get("blur_sensitivity", "normal")
+        rule = classify_wildlife_focus if self.profile in WILDLIFE_PROFILES else classify_subject_focus
+        focus = {**measurement, **rule(measurement, sensitivity)}
+        return {**self._classify_result(result, focus), "subject_focus": focus}
 
-        规则优先级：
-          D 级（废片）：主体模糊 / 闭眼 / 严重过曝死白 / 严重欠曝死黑
-          C 级（存疑）：过曝 / 欠曝 / 空镜 / 质量较差
-          B 级（良好）：无缺陷，中等质量
-          A 级（精选）：无缺陷，高质量（人脸清晰+曝光准确+构图好）
-        """
+    def _classify_result(self, result, focus):
         th = self.th
         reasons = []
         s = result["sharpness"]
         b = result["brightness"]
         ai = result["ai_score"]
-
-        category, stars = self._compute_category(result)
+        category, stars = self._compute_category(result, focus)
 
         # ====== D 级：硬缺陷直接废片 ======
         if category == "blurred":
+            reason = {"bird": "鸟眼与头部模糊", "animal_pose": "动物眼部与头部模糊"}.get(focus["source"], "主体模糊")
             return {"grade": "D", "action": "discard",
-                    "reasons": ["主体模糊"], "category": category, "stars": stars}
+                    "reasons": [reason], "category": category, "stars": stars}
+        if category == "focus_review":
+            if self.profile in WILDLIFE_PROFILES:
+                reason = {"no_subject": "未定位动物", "model_missing": "缺少对焦模型",
+                          "small_subject": "主体过小", "no_landmarks": "眼部证据不足"}.get(
+                              focus.get("reason"), "眼部对焦待复核")
+                return {"grade": "C", "action": "keep", "reasons": [reason],
+                        "category": category, "stars": stars}
+            return {"grade": "C", "action": "keep",
+                    "reasons": ["主体对焦待复核"], "category": category, "stars": stars}
         if category == "closed_eyes":
             # 群像或活动现场的闭眼判断更容易受小脸、侧脸影响，进入复核而非硬删。
             if self.profile == "event" or result.get("face_count", 0) > 1:
@@ -2370,7 +2350,7 @@ class PhotoAnalyzer:
         if category == "empty":
             reasons.append("空镜")
         if category == "poor":
-            if s < th["blur_mild"]:
+            if focus["status"] != "sharp" and s < th["blur_mild"]:
                 reasons.append("整体偏模糊")
             else:
                 reasons.append("质量较低")
@@ -2383,8 +2363,8 @@ class PhotoAnalyzer:
                 reasons.append("偏亮")
 
         max_local = result.get("max_local_sharpness", 999)
-        if max_local < th.get("focus_miss_th", 50):
-            reasons.append("局部虚焦")
+        if focus["source"] == "none" and max_local < th.get("focus_miss_th", 50):
+            reasons.append("全图未找到明显锐利区域")
 
         esc = result.get("empty_scene") or {}
         if esc.get("is_empty") and result.get("faces"):
@@ -2402,7 +2382,9 @@ class PhotoAnalyzer:
                     "reasons": reasons, "category": category, "stars": stars}
 
         # ====== A / B 级：无硬缺陷，按质量分级 ======
-        if not reasons:
+        if self.profile in WILDLIFE_PROFILES:
+            reasons.insert(0, "鸟眼清晰" if focus["source"] == "bird" else "动物眼部清晰")
+        elif not reasons:
             ct = result.get("content_type", "general")
             ct_labels = {"portrait":"人像", "group_photo":"合影", "casual_portrait":"人像",
                          "animal":"动物", "people_animal":"人与动物",
@@ -2410,7 +2392,9 @@ class PhotoAnalyzer:
                          "night":"夜景", "document":"文档", "flat_empty":"空镜", "general":"综合"}
             reasons = [ct_labels.get(ct, "正常")]
 
-        if ai >= th["grade_a"]:
+        if self.profile in WILDLIFE_PROFILES:
+            grade, action = ("A" if stars == 5 else "B"), "keep"
+        elif ai >= th["grade_a"]:
             grade, action = "A", "keep"
         elif ai >= th["grade_b"]:
             grade, action = "B", "keep"
@@ -2430,7 +2414,7 @@ class PhotoAnalyzer:
         """
         for r in results:
             if (r.get("burst_group_id") and not r.get("burst_group_best")
-                    and r.get("burst_group_kind") != "similar"):
+                    and r.get("burst_group_kind") != "similar" and r.get("category") != "focus_review"):
                 r["technical_category"] = r.get("category", "selected")
                 r["category"] = "duplicates"
                 r["stars"] = None
@@ -2449,6 +2433,8 @@ class PhotoAnalyzer:
             # 相对排名只用于无技术缺陷的照片，不能覆盖硬伤或待复核判断。
             if r.get("grade") == "D" or r.get("category") != "selected":
                 continue
+            if r.get("subject_focus", {}).get("source") in ("wildlife", "bird", "animal_pose"):
+                continue  # 动物模式使用绝对对焦等级，避免批量百分位把 B 提升为 A。
             ct = r.get("content_type", "general")
             groups[ct].append(r)
 

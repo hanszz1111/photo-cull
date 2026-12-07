@@ -1,5 +1,30 @@
 # 同类项目对标与升级记录
 
+## 飞鸟与野生动物模式
+
+| 项目 | 借鉴与取舍 |
+|---|---|
+| [SuperPicky](https://github.com/jamesphotography/SuperPicky) | 采用作者发布的 CUB-200 鸟眼和喙定位权重，通用检测漏掉鸟时再调用作者发布的分割模型提取检测框 |
+| [Project Kestrel](https://github.com/SanjaySoniLV/ProjectKestrel) | 借鉴按主体评估、按场景排序。这里测量定位出的眼周小区域，并把全图评分放在眼部合格之后 |
+| [good-birds](https://github.com/herzigma/good-birds) | 借鉴连拍内比较。绝对对焦证据仍决定能否进入精选 |
+| [OpenMMLab RTMPose](https://github.com/open-mmlab/mmpose/blob/main/configs/animal_2d_keypoint/rtmpose/ap10k/rtmpose_ap10k.yml) | 野生动物模式使用官方 AP-10K 模型估计哺乳动物眼鼻位置 |
+
+鸟类权重来自 [SuperPicky 模型仓库](https://huggingface.co/jamesphotography/SuperPicky-models)，哺乳动物权重来自 OpenMMLab 的 ONNX SDK。安装脚本校验固定版本的 SHA-256，模型独立下载，分析时在本机推理。焦度阈值仍为工程初值。远距离飞鸟、遮挡、眼位定位失败或弱纹理照片交由人工复核。
+
+公开凤头鹦鹉和美洲隼原图在本机判为 A，处理后的明确头部模糊版本可判 D。仅模糊鸟身的对照仍通过眼部清晰度检查。另一张较强模糊版本曾在锐利羽毛处得到高分，加入原图与镜像的眼位一致性检查后改为 C 待复核。另验证一张 Nikon Z 6 NEF 可以半尺寸显影和完成分析，该样片仅用于验证 RAW 流程。
+
+## 主体对焦专项
+
+| 项目 | 借鉴与取舍 |
+|---|---|
+| [Facet 复核界面](https://github.com/ncoevoet/facet/blob/master/docs/VIEWER.md) | 将主体裁切用于局部复核，并在组内比较清晰度。本项目复用现有主体检测结果，同组测量部位一致时优先比较主体细节 |
+| [SuperPicky](https://github.com/superpickyapp/Superpicky) | 独立判断鸟眼可见度和头部锐度。本项目暂用动物框内多个区域佐证，适用于有足够纹理的动物主体 |
+| [focus-stacking](https://github.com/oorona/focus-stacking) 与 [NTIA CPBD 实现说明](https://github.com/NTIA/NRMetricFramework/blob/master/documentation/ReportCPBD.md) | 比较梯度类焦度算子和基于边缘的感知模糊思路。这里使用两个平滑尺度的 Sobel 梯度比，并将纹理不足的区域交给人工复核 |
+
+排查发现全图清晰度容易受背景影响，小脸和开合分也曾影响主体虚焦判定。现在对主脸眼区、主脸内侧或动物主体单独测量；合影主脸之间存在分歧时进入复核。该方法复用现有检测框，无需增加模型。当前阈值基于受控样图和少量公开照片验证，真实批次的误拒率与漏检率尚未测量。鸟体结果只反映主体区域，精确的鸟眼或头部对焦仍待专项验证。
+
+24 项测试通过。公开人像原图与仅虚化背景的版本都判为主体清晰，模糊主脸的版本判为主体模糊。公开犬类样片的强模糊版本使动物检测失效，对焦因此标为未知。桌面和窄屏 Chrome 均验证了筛选、预览和待复核保护。
+
 ## 2026-12-07 续查与迭代
 
 | 项目 | 优点 | 局限与取舍 |

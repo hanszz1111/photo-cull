@@ -14,6 +14,10 @@ bash run.sh
 
 在 Windows 上，运行 `py -3.12 download_runtime_model.py`、`py -3.12 -m pip install -r requirements.txt`，再运行 `py -3.12 app.py` 并访问 [本地筛图界面](http://127.0.0.1:8765)。如需桌面窗口，可改为运行 `py -3.12 desktop_app.py`。
 
+## 飞鸟与野生动物
+
+安装依赖后，可运行 `python install_wildlife_models.py` 下载专项模型，或加 `--bird-only` 只安装鸟类权重。再从「分析设置 → 拍摄类型」选择「飞鸟 / 鸟类」或「野生动物」。两种模式按眼部对焦筛选和排序，证据不足的照片默认保留供人工复核。
+
 ## 模型与训练资料
 
 - `face_landmarker.task` 是分析依赖，脚本从 [Google MediaPipe](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker) 下载并校验文件。
