@@ -1,4 +1,5 @@
 """AI 智能筛图工具 v2.0 — 原生桌面版（PyWebView）"""
+import argparse
 import sys
 import os
 import threading
@@ -16,7 +17,7 @@ def _get_base_dir():
 
 
 sys.path.insert(0, _get_base_dir())
-from app import app
+from app import ALLOWED_ORIGINS, app
 
 PORT = 8765
 BASE_URL = f"http://127.0.0.1:{PORT}"
@@ -52,6 +53,16 @@ class FlaskServer:
 
 
 def main():
+    if "--browser" in sys.argv:
+        parser = argparse.ArgumentParser(description="Run Photo Cull in browser mode")
+        parser.add_argument("--browser", action="store_true")
+        parser.add_argument("--port", type=int, default=PORT)
+        port = parser.parse_args().port
+        ALLOWED_ORIGINS.add(f"http://127.0.0.1:{port}")
+        ALLOWED_ORIGINS.add(f"http://localhost:{port}")
+        app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False)
+        return
+
     print(f"\n  AI 智能筛图 v2.0")
     print(f"  后端服务: {BASE_URL}\n")
 

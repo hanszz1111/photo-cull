@@ -28,6 +28,10 @@
     <span id="headerTitle" class="header-title"></span>
   </div>
   <div class="header-actions" id="headerActions">
+    <details class="model-status" id="modelStatus">
+      <summary class="btn btn-sm btn-ghost" id="modelStatusSummary">模型状态</summary>
+      <ul id="modelStatusList"><li>正在检查…</li></ul>
+    </details>
     <button class="btn btn-sm btn-ghost" type="button" id="btnBack" style="display:none"><svg class="icon" aria-hidden="true"><use href="#icon-back"/></svg>返回</button>
     <button class="btn btn-sm btn-primary" type="button" onclick="switchView('export')" id="btnGoExport" style="display:none"><svg class="icon" aria-hidden="true"><use href="#icon-export"/></svg>导出</button>
   </div>
@@ -49,7 +53,7 @@
               <p class="wb-project-path" id="wbProjectPath">选择文件夹或多个文件，也可以将照片拖到窗口。</p>
             </div>
           </div>
-          <p class="format-note" id="wbSourceNote">支持 JPEG、PNG、TIFF、HEIC 和主流相机 RAW</p>
+          <p class="format-note" id="wbSourceNote">支持 JPEG、PNG、TIFF、HEIC、AVIF 和主流相机 RAW</p>
           <div class="wb-project-stats" id="wbProjectStats" style="display:none">
             <div class="wb-stat"><span>A 精选</span><span class="wb-stat-num a" id="wbStatA">0</span></div>
             <div class="wb-stat"><span>B 良好</span><span class="wb-stat-num b" id="wbStatB">0</span></div>
@@ -98,6 +102,13 @@
               </select>
             </label>
             <label class="settings-check"><input id="detectClosedEyes" type="checkbox" checked onchange="setCullOption('detect_closed_eyes', this.checked)"> 检测闭眼</label>
+            <div class="preference-settings">
+              <div class="preference-controls">
+                <label class="settings-check"><input id="learnPreferences" type="checkbox" aria-describedby="preferenceStatus" disabled> 学习我的选片习惯</label>
+                <button class="btn btn-sm btn-ghost" id="resetPreferences" type="button" disabled>清空学习记录</button>
+              </div>
+              <p id="preferenceStatus" role="status">正在读取本地偏好…</p>
+            </div>
           </div>
         </details>
       </section>
@@ -166,6 +177,7 @@
           <button class="filter-chip" data-filter="landscape" aria-pressed="false">风景</button>
           <button class="filter-chip" data-filter="blur" aria-pressed="false">主体模糊</button>
           <button class="filter-chip" data-filter="focus_review" aria-pressed="false">对焦待复核</button>
+          <button class="filter-chip" data-filter="needs_review" aria-pressed="false">全部待复核</button>
           <button class="filter-chip" data-filter="eye_sharp" aria-pressed="false" hidden>眼部清晰</button>
           <button class="filter-chip" data-filter="closed_eye" aria-pressed="false">闭眼</button>
           <button class="filter-chip" data-filter="eyes_review" aria-pressed="false">眼睛开合待复核</button>
@@ -197,7 +209,8 @@
         <span class="review-grid-hint">双击照片或按 Enter 预览</span>
         <button class="btn btn-sm btn-ghost" id="openSelectedPreview" onclick="openPreviewOverlay(state.selectedIndex)" disabled>预览</button>
       </div>
-      <div class="review-grid" id="reviewGrid"></div>
+      <p class="review-timings" id="reviewTimings" hidden></p>
+    <div class="review-grid" id="reviewGrid"></div>
     </section>
   </div>
 </main>
@@ -208,6 +221,8 @@
     <span class="preview-counter" id="previewCounter">0 / 0</span>
     <span class="preview-filename" id="previewFilename"></span>
     <span id="previewFocusStatus" class="preview-focus-status" hidden></span>
+    <button class="btn btn-sm btn-ghost" type="button" id="previewFocusDetail" aria-pressed="false" hidden>局部复核</button>
+    <button class="btn btn-sm btn-ghost burst-favorite" type="button" id="previewGroupFavorite" aria-pressed="false" hidden>组内首选</button>
     <button class="preview-btn-icon" id="previewBtnClose" aria-label="关闭预览" title="关闭 (Esc)"><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
   </div>
   <div class="preview-body">
@@ -216,16 +231,60 @@
       <img id="previewMainImage" alt="" draggable="false" />
       <canvas id="previewFaceCanvas" class="preview-face-canvas"></canvas>
     </div>
+    <details class="rating-details" id="previewRating">
+      <summary class="btn btn-sm btn-ghost">评分说明</summary>
+      <div id="previewRatingContent"></div>
+      <div id="previewCloudReview" class="preview-cloud-review" hidden>
+        <button class="btn btn-sm btn-ghost" type="button" id="btnLLMReview">云端复核</button>
+        <p id="llmResult" role="status" hidden></p>
+      </div>
+    </details>
     <div class="preview-burst-panel" id="previewBurstPanel" style="display:none">
       <div class="burst-panel-header">📸 同组对比</div>
       <div class="burst-panel-list" id="previewBurstList"></div>
     </div>
+    <section id="focusReviewPanel" class="focus-review-panel" aria-label="原图局部复核" hidden>
+      <div class="focus-review-controls">
+        <button class="btn btn-sm btn-ghost" type="button" id="focusBlindToggle" hidden>盲选</button>
+        <label id="focusReviewFaceLabel" hidden>当前人物 <select id="focusReviewFace"></select></label>
+        <button class="btn btn-sm btn-ghost" type="button" id="focusReviewSaveFace" hidden>设为主要人物</button>
+        <button class="btn btn-sm btn-ghost" type="button" id="focusReviewResetFace" hidden>恢复自动选脸</button>
+        <label>测量区域 <select id="focusReviewRegion"></select></label>
+        <label id="focusReviewPeerLabel" hidden>同组对比 <select id="focusReviewPeer"></select></label>
+        <label id="focusReviewPeerFaceLabel" hidden>对比人物 <select id="focusReviewPeerFace"></select></label>
+        <label>同步缩放
+          <select id="focusReviewScale">
+            <option value=".5">50%</option><option value="1" selected>100%</option><option value="2">200%</option>
+          </select>
+        </label>
+        <small id="focusReviewMatchStatus" aria-live="polite"></small>
+      </div>
+      <div class="focus-review-panes">
+        <figure><figcaption><span id="focusReviewMainCaption">当前照片</span>
+            <small class="focus-review-evidence" id="focusReviewMainEvidence" aria-live="polite" hidden></small></figcaption>
+          <div class="focus-review-crop" id="focusReviewMainCrop"></div></figure>
+        <figure id="focusReviewPeerPane" hidden><figcaption><span id="focusReviewPeerCaption">同组照片</span>
+            <small class="focus-review-evidence" id="focusReviewPeerEvidence" aria-live="polite" hidden></small></figcaption>
+          <div class="focus-review-crop" id="focusReviewPeerCrop"></div></figure>
+      </div>
+      <div class="focus-preference" id="focusPreference" hidden>
+        <div class="focus-preference-actions" role="group" aria-label="记录双图偏好">
+          <button class="btn btn-sm btn-ghost" type="button" data-pair-choice="left">当前更好</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-pair-choice="right">对比图更好</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-pair-choice="tie">相当</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-pair-choice="skip">跳过</button>
+        </div>
+        <p id="focusPreferenceStatus" role="status"></p>
+      </div>
+    </section>
   </div>
   <div class="preview-bottombar">
     <div class="preview-nav">
       <button class="preview-btn" id="previewBtnPrev" aria-label="上一张" title="上一张 (←)"><svg class="icon" aria-hidden="true"><use href="#icon-back"/></svg></button>
       <span class="preview-pos" id="previewPos">0 / 0</span>
       <button class="preview-btn" id="previewBtnNext" aria-label="下一张" title="下一张 (→)"><svg class="icon" aria-hidden="true"><use href="#icon-arrow"/></svg></button>
+      <button class="preview-btn" type="button" id="previewPrevGroup" title="上一组 ([)">上一组</button>
+      <button class="preview-btn" type="button" id="previewNextGroup" title="下一组 (])">下一组</button>
     </div>
     <div class="preview-grades" id="previewGrades">
       <button class="preview-grade-btn A" id="previewGradeA" title="A 优秀 (1)">A</button>
@@ -236,6 +295,7 @@
     <div class="preview-keep">
       <button class="preview-btn preview-btn-keep" id="previewBtnKeep">保留 <kbd>P</kbd></button>
       <button class="preview-btn preview-btn-discard" id="previewBtnDiscard">废弃 <kbd>X</kbd></button>
+      <button class="preview-btn" type="button" id="previewResetDecision" hidden>恢复 AI 建议</button>
     </div>
     <div class="preview-tags">
       <button class="preview-tag-btn" id="previewTagBlink" title="闭眼 (6)">闭眼</button>
@@ -275,7 +335,7 @@
           <h2 class="export-action-title">RAW 评分旁车文件</h2>
           <p class="export-action-hint">在 RAW 同目录生成同名 XMP，已有旁车文件会跳过。</p>
         </div>
-        <div class="export-action-btns"><button class="btn btn-primary" onclick="executeAction('xmp')">导出 XMP</button></div>
+        <div class="export-action-btns"><button class="btn btn-primary" onclick="executeAction('xmp', this)">导出 XMP</button></div>
       </div>
       <div class="export-action-group">
         <div>
@@ -283,8 +343,8 @@
           <p class="export-action-hint">分别放入「精选」和「废片」文件夹。</p>
         </div>
         <div class="export-action-btns">
-          <button class="btn btn-ghost" onclick="executeAction('copy')">复制照片</button>
-          <button class="btn btn-warning" onclick="executeAction('move')">移动照片</button>
+          <button class="btn btn-ghost" onclick="executeAction('copy', this)">复制照片</button>
+          <button class="btn btn-warning" onclick="executeAction('move', this)">移动照片</button>
         </div>
       </div>
       <div class="export-action-group">
@@ -293,11 +353,24 @@
           <p class="export-action-hint">分别放入 A、B、C、D 四个文件夹。</p>
         </div>
         <div class="export-action-btns">
-          <button class="btn btn-ghost" onclick="executeAction('organize_copy')">按等级复制</button>
-          <button class="btn btn-warning" onclick="executeAction('organize_move')">按等级移动</button>
+          <button class="btn btn-ghost" onclick="executeAction('organize_copy', this)">按等级复制</button>
+          <button class="btn btn-warning" onclick="executeAction('organize_move', this)">按等级移动</button>
         </div>
       </div>
     </div>
+    <dialog class="export-dialog" id="exportDialog" aria-labelledby="exportDialogTitle">
+      <h2 id="exportDialogTitle"></h2>
+      <p id="exportDialogStatus" role="status"></p>
+      <p class="export-action-hint" id="exportDialogCounts"></p>
+      <details id="exportDialogIssues" hidden>
+        <summary>查看跳过与失败的照片</summary>
+        <ul id="exportDialogIssueList"></ul>
+      </details>
+      <div class="export-action-btns">
+        <button class="btn btn-ghost" type="button" id="exportDialogClose" autofocus>取消</button>
+        <button class="btn btn-primary" type="button" id="exportDialogConfirm" hidden></button>
+      </div>
+    </dialog>
   </div>
 </main>
 

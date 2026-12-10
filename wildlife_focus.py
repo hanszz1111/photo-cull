@@ -1,10 +1,15 @@
 """Local wildlife landmarks and focus measurements at decoded image resolution."""
 import logging
+import os
+import platform
+import sys
 import threading
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+from photo_thresholds import THRESHOLDS
 
 from subject_focus import _measure
 
@@ -27,17 +32,40 @@ class WildlifeFocus:
         self._create_session = create_session
         self._sessions = {}
         self._lock = threading.Lock()
+        default = 2 if (sys.platform == "darwin" and platform.machine() == "arm64"
+                        and (os.cpu_count() or 1) >= 6) else 1
+        try:
+            self.threads = min(4, max(1, int(os.environ.get("AI_CULL_WILDLIFE_THREADS", default))))
+        except ValueError:
+            self.threads = default
+
+    def _model_path(self, name):
+        installed = self.model_dir / MODEL_FILES[name]
+        bundled = Path(__file__).resolve().with_name("models") / MODEL_FILES[name]
+        if self.model_dir == MODEL_DIR and not installed.is_file() and bundled.is_file():
+            return bundled
+        return installed
+
+    def model_status(self):
+        with self._lock:
+            return {name: self._describe_model(name) for name in MODEL_FILES}
+
+    def _describe_model(self, name):
+        path = self._model_path(name)
+        key, session = self._sessions.get(name, (None, None))
+        loaded = session is not None if key is not None and key == self._model_key(name) else None
+        return {"path": str(path), "available": path.is_file() and loaded is not False, "loaded": loaded}
 
     def _model_key(self, name):
         try:
-            stat = (self.model_dir / MODEL_FILES[name]).stat()
-            return stat.st_size, stat.st_mtime_ns
+            stat = self._model_path(name).stat()
+            return stat.st_size, stat.st_mtime_ns, stat.st_ino
         except OSError:
             return None
 
     def cache_variant(self, profile):
         names = ("bird_pose", "bird_detector") if profile == "bird" else MODEL_FILES
-        return ",".join(str(self._model_key(name)) for name in names)
+        return f"cpu{self.threads}:" + ",".join(str(self._model_key(name)) for name in names)
 
     def _session(self, name):
         key = self._model_key(name)
@@ -49,7 +77,8 @@ class WildlifeFocus:
                     try:
                         import onnxruntime as ort
                         session = self._create_session(
-                            ort, str(self.model_dir / MODEL_FILES[name]), ["CPUExecutionProvider"])
+                            ort, str(self._model_path(name)), ["CPUExecutionProvider"],
+                            threads=self.threads)
                     except Exception as exc:
                         _LOG.warning("Could not load %s: %s", name, exc)
                 self._sessions[name] = (key, session)
@@ -107,7 +136,7 @@ class WildlifeFocus:
         scores = np.minimum(hor[0].max(axis=1), ver[0].max(axis=1))
         return coords[:3], scores[:3]  # AP-10K left eye, right eye, nose.
 
-    def measure(self, image, analysis_shape, animals):
+    def measure(self, image, analysis_shape, animals, *, mark=None):
         result = {"source": "wildlife", "regions": [], "reason": "no_subject"}
         if not animals:
             return result
@@ -116,6 +145,8 @@ class WildlifeFocus:
         result = {"source": "bird" if bird else "animal_pose", "regions": []}
         model = "bird_pose" if bird else "animal_pose"
         session = self._session(model)
+        if mark is not None:
+            mark("wildlife_pose_setup")
         if session is None:
             return {**result, "reason": "model_missing"}
         ih, iw = image.shape[:2]
@@ -128,13 +159,19 @@ class WildlifeFocus:
         if min(crop.shape[:2]) < 64:
             return {**result, "reason": "small_subject"}
         coords, scores = self._landmarks(crop, bird, session)
+        if mark is not None:
+            mark("wildlife_pose")
         regions = measure_landmarks(crop, coords, scores, bird=bird)
+        if mark is not None:
+            mark("wildlife_eye_metrics")
         if bird and any(r["measured_on"] == "eye" and r["detail_ratio"] >= 1.70 for r in regions):
             flipped, visibility = self._landmarks(cv2.flip(crop, 1), bird, session)
             flipped[:, 0] = crop.shape[1] - 1 - flipped[:, 0]
             for region in regions:
                 if region["measured_on"] == "eye":
                     region["stable"] = corroborates_eye(region["rect"], flipped[:2], visibility[:2])
+            if mark is not None:
+                mark("wildlife_mirror")
         for region in regions:
             x, y, w, h = region.pop("rect")
             region["box"] = [round(value, 5) for value in ((x0 + x) / iw, (y0 + y) / ih, w / iw, h / ih)]
@@ -200,8 +237,8 @@ def _sample_patch(gray, point, radius, minimum, *, clip=False):
 def classify_wildlife_focus(measurement, sensitivity):
     regions = measurement["regions"]
     eyes = [r for r in regions if r["measured_on"] == "eye"]
-    soft, clear = {"low": (1.25, 1.70), "normal": (1.35, 1.85),
-                   "high": (1.43, 2.00)}.get(sensitivity, (1.35, 1.85))
+    thresholds = THRESHOLDS["focus"]["wildlife"]
+    soft, clear = thresholds.get(sensitivity, thresholds["normal"])
     if not regions:
         return {"status": "unknown", "detail_ratio": None, "evidence": "none"}
     detail = max(r["detail_ratio"] for r in (eyes or regions))

@@ -4,13 +4,51 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from xml.etree import ElementTree as ET
 
-from workflow import export_sidecars, iter_analysis_jobs, read_job, save_job
+from photo_workflow import export_photos, export_sidecars, iter_analysis_jobs, project_favorites, project_subject_choices, read_job, save_job
 from test_review_regressions import source_function
 from types import SimpleNamespace
 import threading
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_export_preflight_and_move_preserve_existing_and_ambiguous_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            files = {}
+            for name in ("left/Same.jpg", "right/same.JPG", "left/old.jpg", "left/new.jpg", "精选/OLD.JPG"):
+                path = folder / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(name, encoding="utf-8")
+                files[name] = path
+            rows = [dict(file=str(path), action="keep") for name, path in files.items() if not name.startswith("精选")]
+            plan = export_photos(rows, folder, "move", preview=True)
+            self.assertEqual(plan["files"], [str(files["left/new.jpg"])])
+            self.assertEqual(len(plan["skipped"]), 3)
+            self.assertTrue(files["left/new.jpg"].exists())
+            self.assertFalse((folder / "精选/new.jpg").exists())
+            result = export_photos(rows, folder, "move")
+            self.assertEqual(result["kept"], 1)
+            self.assertEqual(len(result["skipped"]), 3)
+            self.assertFalse(files["left/new.jpg"].exists())
+            self.assertEqual((folder / "精选/new.jpg").read_text(encoding="utf-8"), "left/new.jpg")
+            for name, path in files.items():
+                if name != "left/new.jpg":
+                    self.assertEqual(path.read_text(encoding="utf-8"), name)
+
+    def test_project_favorites_keep_one_valid_member_per_group(self):
+        rows = [{"file": f"{name}.jpg", "burst_group_id": group, "burst_group_size": 2 if group else 1}
+                for name, group in (("a", 1), ("b", 1), ("c", 2), ("d", None))]
+        favorites = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "other.jpg"]
+        self.assertEqual(project_favorites(favorites, rows), ["a.jpg", "c.jpg"])
+
+    def test_saved_primary_face_must_belong_to_project_and_have_a_valid_box(self):
+        choices = {"a.jpg": [.2, .3, .4, .4], "outside.jpg": [.1, .1, .2, .2],
+                   "b.jpg": [.8, .1, .3, .2], "c.jpg": [0, 0, float("nan"), .2],
+                   "d.jpg": [False, 0, .2, .2]}
+        rows = [{"file": name} for name in ("a.jpg", "b.jpg", "c.jpg", "d.jpg")]
+        self.assertEqual(project_subject_choices(choices, rows), {"a.jpg": choices["a.jpg"]})
+        self.assertEqual(project_subject_choices(None, rows), {})
+
     def test_cancel_stops_submission_and_returns_inflight_results(self):
         cancelled = threading.Event()
         with ThreadPoolExecutor(max_workers=3) as executor:
@@ -61,6 +99,10 @@ class WorkflowTests(unittest.TestCase):
             raw = Path(folder) / "测试.arw"
             raw.write_bytes(b"original")
             rows = [dict(file=str(raw), grade="A", action="keep")]
+            plan = export_sidecars(rows, {".arw"}, preview=True)
+            self.assertEqual(plan["files"], [str(raw)])
+            self.assertEqual(plan["counts"], {"5 星": 1})
+            self.assertFalse(raw.with_suffix(".xmp").exists())
             report = export_sidecars(rows, {".arw"})
             self.assertEqual(report["written"], 1)
             sidecar = raw.with_suffix(".xmp")

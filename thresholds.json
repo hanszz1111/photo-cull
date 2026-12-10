@@ -1,0 +1,280 @@
+{
+  "version": "1",
+  "presets": {
+    "strict": {
+      "grade_a": 62,
+      "grade_b": 52,
+      "grade_c": 32,
+      "sharp_40": 280,
+      "sharp_35": 140,
+      "sharp_28": 80,
+      "sharp_18": 42,
+      "sharp_8": 22,
+      "bright_20_lo": 60,
+      "bright_20_hi": 200,
+      "bright_15_lo": 36,
+      "bright_15_hi": 226,
+      "bright_0_lo": 12,
+      "bright_0_hi": 248,
+      "face_25": 190,
+      "face_20": 100,
+      "face_12": 55,
+      "face_6": 28,
+      "face_eye_severe": 12,
+      "face_eye_penalty_severe": 10,
+      "face_eye_mild": 26,
+      "face_eye_penalty_mild": 4,
+      "comp_15": 72,
+      "comp_10": 55,
+      "blur_severe": 25,
+      "blur_moderate": 45,
+      "blur_mild": 72,
+      "dark_flag": 10,
+      "bright_flag": 246,
+      "shadow_clip_th": 0.02,
+      "highlight_clip_th": 0.02,
+      "empty_edge_th": 0.04,
+      "focus_miss_th": 38,
+      "sharp_bonus_th": 320,
+      "sharp_penalty_th": 32,
+      "face_bonus_th": 58,
+      "face_penalty_th": 26,
+      "eye_open_th": 26,
+      "eye_partial_th": 14,
+      "eye_closed_th": 0.65
+    },
+    "normal": {
+      "grade_a": 56,
+      "grade_b": 44,
+      "grade_c": 24,
+      "sharp_40": 200,
+      "sharp_35": 100,
+      "sharp_28": 55,
+      "sharp_18": 28,
+      "sharp_8": 14,
+      "bright_20_lo": 52,
+      "bright_20_hi": 210,
+      "bright_15_lo": 30,
+      "bright_15_hi": 230,
+      "bright_0_lo": 8,
+      "bright_0_hi": 252,
+      "face_25": 150,
+      "face_20": 75,
+      "face_12": 38,
+      "face_6": 16,
+      "face_eye_severe": 16,
+      "face_eye_penalty_severe": 12,
+      "face_eye_mild": 30,
+      "face_eye_penalty_mild": 5,
+      "comp_15": 65,
+      "comp_10": 45,
+      "blur_severe": 20,
+      "blur_moderate": 38,
+      "blur_mild": 62,
+      "dark_flag": 15,
+      "bright_flag": 242,
+      "shadow_clip_th": 0.02,
+      "highlight_clip_th": 0.02,
+      "empty_edge_th": 0.06,
+      "focus_miss_th": 38,
+      "sharp_bonus_th": 250,
+      "sharp_penalty_th": 28,
+      "face_bonus_th": 52,
+      "face_penalty_th": 22,
+      "eye_open_th": 28,
+      "eye_partial_th": 16,
+      "eye_closed_th": 0.5
+    },
+    "lenient": {
+      "grade_a": 50,
+      "grade_b": 36,
+      "grade_c": 18,
+      "sharp_40": 160,
+      "sharp_35": 80,
+      "sharp_28": 42,
+      "sharp_18": 20,
+      "sharp_8": 10,
+      "bright_20_lo": 46,
+      "bright_20_hi": 216,
+      "bright_15_lo": 24,
+      "bright_15_hi": 236,
+      "bright_0_lo": 5,
+      "bright_0_hi": 254,
+      "face_25": 120,
+      "face_20": 55,
+      "face_12": 28,
+      "face_6": 12,
+      "face_eye_severe": 8,
+      "face_eye_penalty_severe": 6,
+      "face_eye_mild": 20,
+      "face_eye_penalty_mild": 2,
+      "comp_15": 58,
+      "comp_10": 38,
+      "blur_severe": 15,
+      "blur_moderate": 30,
+      "blur_mild": 50,
+      "dark_flag": 5,
+      "bright_flag": 252,
+      "shadow_clip_th": 0.035,
+      "highlight_clip_th": 0.035,
+      "empty_edge_th": 0.02,
+      "focus_miss_th": 25,
+      "sharp_bonus_th": 200,
+      "sharp_penalty_th": 22,
+      "face_bonus_th": 48,
+      "face_penalty_th": 18,
+      "eye_open_th": 20,
+      "eye_partial_th": 10,
+      "eye_closed_th": 0.38
+    }
+  },
+  "weights": {
+    "portrait": [
+      28,
+      8,
+      40,
+      16,
+      5,
+      3
+    ],
+    "group_photo": [
+      30,
+      12,
+      35,
+      14,
+      5,
+      4
+    ],
+    "casual_portrait": [
+      30,
+      12,
+      30,
+      16,
+      7,
+      5
+    ],
+    "animal": [
+      35,
+      12,
+      28,
+      12,
+      8,
+      5
+    ],
+    "people_animal": [
+      30,
+      12,
+      35,
+      14,
+      5,
+      4
+    ],
+    "landscape": [
+      45,
+      10,
+      0,
+      25,
+      12,
+      8
+    ],
+    "architecture": [
+      45,
+      10,
+      0,
+      25,
+      8,
+      12
+    ],
+    "night": [
+      38,
+      5,
+      0,
+      25,
+      14,
+      18
+    ],
+    "macro": [
+      50,
+      12,
+      0,
+      16,
+      15,
+      7
+    ],
+    "document": [
+      50,
+      10,
+      0,
+      12,
+      3,
+      25
+    ],
+    "flat_empty": [
+      40,
+      15,
+      0,
+      15,
+      5,
+      25
+    ],
+    "general": [
+      40,
+      12,
+      0,
+      18,
+      12,
+      18
+    ]
+  },
+  "focus": {
+    "subject": {
+      "low": [
+        1.28,
+        1.55
+      ],
+      "normal": [
+        1.36,
+        1.65
+      ],
+      "high": [
+        1.48,
+        1.75
+      ]
+    },
+    "wildlife": {
+      "low": [
+        1.25,
+        1.7
+      ],
+      "normal": [
+        1.35,
+        1.85
+      ],
+      "high": [
+        1.43,
+        2.0
+      ]
+    }
+  },
+  "burst": {
+    "profile_gap": {
+      "event": 3.0,
+      "bird": 1.5,
+      "wildlife": 1.5
+    },
+    "hash_distance": {
+      "low": [
+        5,
+        13
+      ],
+      "normal": [
+        8,
+        18
+      ],
+      "high": [
+        11,
+        23
+      ]
+    }
+  }
+}

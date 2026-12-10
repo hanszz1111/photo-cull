@@ -1,4 +1,7 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 try:
     import cv2
@@ -7,7 +10,7 @@ except ImportError:
     cv2 = np = None
 
 if cv2 is not None:
-    from wildlife_focus import classify_wildlife_focus, corroborates_eye, measure_landmarks
+    from wildlife_focus import WildlifeFocus, classify_wildlife_focus, corroborates_eye, measure_landmarks
 
 
 @unittest.skipUnless(cv2 is not None, "OpenCV and NumPy required")
@@ -17,6 +20,18 @@ class WildlifeFocusTests(unittest.TestCase):
         self.gray = rng.integers(20, 235, (240, 320), dtype=np.uint8)
         self.coords = np.array([[88, 75], [120, 96], [158, 80]])
         self.scores = [.98, .05, .96]
+
+    def test_thread_setting_and_model_replacement_invalidate_measurements(self):
+        with TemporaryDirectory() as directory:
+            model_dir = Path(directory)
+            with patch.dict("os.environ", {"AI_CULL_WILDLIFE_THREADS": "1"}):
+                single = WildlifeFocus(None, model_dir)
+            with patch.dict("os.environ", {"AI_CULL_WILDLIFE_THREADS": "2"}):
+                dual = WildlifeFocus(None, model_dir)
+            self.assertNotEqual(single.cache_variant("bird"), dual.cache_variant("bird"))
+            before = dual.cache_variant("bird")
+            (model_dir / "cub200_keypoint_resnet50.onnx").write_bytes(b"new weights")
+            self.assertNotEqual(before, dual.cache_variant("bird"))
 
     def classify(self, gray, scores=None):
         regions = measure_landmarks(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), self.coords,

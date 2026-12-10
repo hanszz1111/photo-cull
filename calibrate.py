@@ -4,6 +4,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from photo_workflow import project_favorites
+
 
 def collect_decisions(project_dir):
     """同一照片重复保存只取最新明确决定；同名文件歧义时跳过。"""
@@ -41,6 +43,32 @@ def collect_decisions(project_dir):
     return list(decisions.values())
 
 
+def summarize_favorites(project_dir):
+    snapshots = {}
+    for path in Path(project_dir).glob("*.json"):
+        try:
+            project = json.loads(path.read_text(encoding="utf-8"))
+            if "group_favorites" not in project:
+                continue
+            rows = project["results"]
+            groups = {}
+            favorites = set(project_favorites(project["group_favorites"], rows))
+            stamp = (str(project.get("saved_at", "")), path.name)
+            for row in rows:
+                if row.get("burst_group_id") and row.get("file"):
+                    groups.setdefault(row["burst_group_id"], []).append(row)
+            for members in groups.values():
+                key = frozenset(str(row["file"]).replace("\\", "/") for row in members)
+                if len(key) < 2 or (key in snapshots and snapshots[key][0] >= stamp):
+                    continue
+                rank = next((row.get("burst_group_rank") for row in members
+                             if row["file"] in favorites), None)
+                snapshots[key] = (stamp, rank)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return Counter(rank for _, rank in snapshots.values() if type(rank) is int and rank > 0)
+
+
 def main():
     folder = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent / "projects"
     decisions = collect_decisions(folder)
@@ -56,6 +84,10 @@ def main():
     print("需要复核的类别：")
     for category, count in corrections.most_common():
         print(f"  {category}: {count}")
+    ranks = summarize_favorites(folder)
+    print(f"明确标记组内首选且有 AI 排名的组: {sum(ranks.values())}")
+    if ranks:
+        print(f"  AI 第 1 名: {ranks[1]}，AI 前 3 名: {sum(ranks[n] for n in (1, 2, 3))}")
 
 
 if __name__ == "__main__":

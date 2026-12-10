@@ -9,7 +9,7 @@ except ImportError:
     cv2 = np = None
 
 if cv2 is not None:
-    from subject_focus import classify_subject_focus, measure_subject_focus
+    from subject_focus import classify_subject_focus, face_review_eyes, main_faces, measure_subject_focus
     from wildlife_focus import WILDLIFE_PROFILES, classify_wildlife_focus
 
 from test_review_regressions import source_function
@@ -57,7 +57,16 @@ class SubjectFocusTests(unittest.TestCase):
             points[a] = SimpleNamespace(x=x / 700, y=y / 500)
             points[b] = SimpleNamespace(x=(x + 32) / 700, y=y / 500)
         measurement = self.measure(self.patch, landmarks={(210, 120, 220, 200): points})
-        self.assertEqual(measurement["regions"][0]["measured_on"], "eyes")
+        region = measurement["regions"][0]
+        self.assertEqual(region["measured_on"], "eyes")
+        self.assertEqual(len(region["eye_boxes"]), 2)
+        left, top, width, height = region["eye_boxes"][0]
+        self.assertAlmostEqual(left + width / 2, 274 / 700, places=4)
+        self.assertAlmostEqual(top + height / 2, 194 / 500, places=4)
+        points[133] = points[33]
+        eyes = face_review_eyes(points, 700, 500)
+        self.assertIsNone(eyes[0])
+        self.assertEqual(eyes[1], region["eye_boxes"][1])
 
     def test_portrait_blink_needs_both_eyelids_and_blendshapes(self):
         eye_state = source_function("analyzer.py", "portrait_eye_state", "FaceAI", math=math)
@@ -67,19 +76,50 @@ class SubjectFocusTests(unittest.TestCase):
             points[corners[0]], points[corners[1]] = SimpleNamespace(x=left, y=.4), SimpleNamespace(x=left+.1, y=.4)
             for i, d in zip(lid, (-.025, .025, -.025, .025)):
                 points[i] = SimpleNamespace(x=left+.05, y=.4+d)
-        self.assertEqual(eye_state(points, {"a": .72, "b": .76}, 600, 300), "review")
-        self.assertEqual(eye_state(points, {"a": .08, "b": .09}, 600, 300), "open")
+        closed = {"eyeBlinkLeft": .72, "eyeBlinkRight": .76}
+        opened = {"eyeBlinkLeft": .08, "eyeBlinkRight": .09}
+        self.assertEqual(eye_state(points, closed, 600, 300), "review")
+        self.assertEqual(eye_state(points, opened, 600, 300), "open")
         for i in (160, 144, 158, 153, 385, 380, 387, 373):
             points[i].y = .4
-        self.assertEqual(eye_state(points, {"a": .72, "b": .76}, 600, 300), "closed")
+        self.assertEqual(eye_state(points, closed, 600, 300), "closed")
+        points[160].x = -0.01
+        self.assertEqual(eye_state(points, closed, 600, 300), "unknown")
+        points[160].x = .25
+        closed["eyeBlinkRight"] = float("nan")
+        self.assertEqual(eye_state(points, closed, 600, 300), "unknown")
 
     def test_portrait_closed_eye_hard_reject_requires_sharp_subject(self):
         category = source_function("analyzer.py", "_compute_category", "PhotoAnalyzer",
-                                   WILDLIFE_PROFILES=WILDLIFE_PROFILES)
+                                   WILDLIFE_PROFILES=WILDLIFE_PROFILES, main_faces=main_faces)
         analyzer = SimpleNamespace(profile="portrait", options={"detect_closed_eyes": True}, th={})
         row = dict(faces=[dict(w=100, h=100, portrait_eye_state="closed")])
         self.assertEqual(category(analyzer, row, {"status": "sharp"})[0], "closed_eyes")
         self.assertEqual(category(analyzer, row, {"status": "unknown"})[0], "closed_eyes_review")
+
+    def test_primary_faces_with_different_eye_states_are_kept_for_review(self):
+        category = source_function("analyzer.py", "_compute_category", "PhotoAnalyzer",
+                                   WILDLIFE_PROFILES=WILDLIFE_PROFILES, main_faces=main_faces)
+        classify_result = source_function("analyzer.py", "_classify_result", "PhotoAnalyzer", main_faces=main_faces)
+        analyzer = SimpleNamespace(profile="portrait", options={}, th={"grade_c": 40},
+                                   _compute_stars=lambda _: 4)
+        analyzer._compute_category = lambda result, focus: category(analyzer, result, focus)
+        faces = [dict(w=110, h=100, portrait_eye_state="closed"),
+                 dict(w=100, h=90, portrait_eye_state="open")]
+        row = dict(faces=faces, face_count=2, ai_score=75, sharpness=100, brightness=128)
+        focus = {"status": "sharp", "source": "face"}
+        self.assertEqual(category(analyzer, row, focus)[0], "closed_eyes_review")
+        result = classify_result(analyzer, row, focus)
+        self.assertEqual((result["category"], result["action"]), ("closed_eyes_review", "keep"))
+        row["faces"] = list(reversed(faces))
+        self.assertEqual(category(analyzer, row, focus)[0], "closed_eyes_review")
+        faces[1]["portrait_eye_state"] = "unknown"
+        self.assertEqual(category(analyzer, row, focus)[0], "closed_eyes_review")
+        faces[1]["portrait_eye_state"] = "closed"
+        self.assertEqual(category(analyzer, row, focus)[0], "closed_eyes")
+        faces[0]["portrait_eye_state"] = "open"
+        faces[1]["w"] = 35
+        self.assertNotIn(category(analyzer, row, focus)[0], ("closed_eyes", "closed_eyes_review"))
 
     def test_small_and_low_texture_subjects_are_unknown(self):
         flat = np.full(self.patch.shape, 120, dtype=np.uint8)

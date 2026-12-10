@@ -1,10 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
 PyInstaller spec for AI智能筛图 (Photo Culling Tool v2.0)
-Build command:  pyinstaller AI智能筛图.spec
+Build command:  pyinstaller app.spec
 """
 import os
-import sys
+from pathlib import Path
 
 # Collect native dynamic libs from rawpy (libraw DLLs)
 rawpy_datas = []
@@ -53,8 +53,28 @@ try:
 except Exception:
     pass
 
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_delvewheel_libs_directory
+
+mediapipe_datas = collect_data_files('mediapipe')
+mediapipe_binaries = collect_dynamic_libs('mediapipe', search_patterns=['*.dll', '*.dylib', '*.so*'])
+
+heif_datas, heif_binaries = collect_delvewheel_libs_directory("pillow_heif")
+root = Path(SPECPATH)
+required_data = ["templates", "static", "face_landmarker.task", "thresholds.json"]
+optional_models = (
+    "aesthetic_model.onnx", "yolov8n.onnx",
+    "models/eye_state_mobilenet.onnx", "eye_state_mobilenet.onnx",
+    "models/face_detection_yunet_2023mar.onnx",
+    "models/cub200_keypoint_resnet50.onnx", "models/yolo11l-seg.onnx",
+    "models/rtmpose-ap10k.onnx",
+)
+model_data = [(str(root / name), str(Path(name).parent))
+              for name in optional_models if (root / name).is_file()]
+
 hidden_imports = [
     # rawpy / imaging
+    'pillow_heif.HeifImagePlugin',
+    'PIL.AvifImagePlugin',
     'rawpy',
     'rawpy.rawpy',
     'exifread',
@@ -125,16 +145,16 @@ hidden_imports = [
     'io',
     'uuid',
     'hashlib',
+    'sqlite3',
+    'ssl',
 ]
 
 a = Analysis(
     ['desktop_app.py'],
     pathex=[],
-    binaries=rawpy_binaries + cv2_binaries,
-    datas=[
-        ('templates', 'templates'),
-        ('static', 'static'),
-    ] + rawpy_datas + cv2_datas + exifread_datas,
+    binaries=rawpy_binaries + cv2_binaries + mediapipe_binaries + heif_binaries,
+    datas=[(str(root / name), name if (root / name).is_dir() else ".") for name in required_data]
+    + model_data + rawpy_datas + cv2_datas + exifread_datas + mediapipe_datas + heif_datas,
     hiddenimports=hidden_imports,
     hookspath=[],
     hooksconfig={},
@@ -142,36 +162,26 @@ a = Analysis(
     excludes=[
         'tkinter.test',
         'tkinter.test.test_tkinter',
-        'unittest',
-        'test',
         'setuptools',
         'pip',
         'pkg_resources',
         'distutils',
         'pydoc',
         'lib2to3',
-        'multiprocessing',
-        'sqlite3',
-        'ssl',
-        'asyncio',
         'curses',
     ],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=None,
     noarchive=False,
 )
 
-pyz = PYZ(a.pure, a.zipped_data, cipher=None)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
     a.binaries,
-    a.zipfiles,
     a.datas,
     [],
-    name='AI-PhotoCull',
+    name=globals().get("CULL_EXE_NAME", "AI-PhotoCull"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

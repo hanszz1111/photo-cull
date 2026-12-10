@@ -1,13 +1,13 @@
 """AI 智能筛图工具 - Web UI 服务端"""
-import os, sys, json, re, time, shutil, threading, base64, sqlite3
-from collections import OrderedDict
+import os, sys, json, re, time, threading, base64, sqlite3
+from hashlib import file_digest, sha256
 from functools import wraps
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
-from flask import Flask, request, jsonify, render_template, send_file
+from flask import Flask, Response, request, jsonify, render_template, send_file
 import cv2
-import numpy as np
+import math
 
 
 def _get_base_dir():
@@ -19,8 +19,15 @@ def _get_base_dir():
 
 
 sys.path.insert(0, _get_base_dir())
-from analyzer import FaceAI, PhotoAnalyzer, SUPPORTED_EXTS, RAW_EXTS, deduplicate_raw_jpg, hamming_distance
-from workflow import read_job, save_job, export_sidecars, iter_analysis_jobs
+from analyzer import FaceAI, PhotoAnalyzer
+from photo_cloud_review import _build_llm_prompt, _call_cloud_llm
+from photo_formats import PHONE_EXTS, RAW_EXTS, SUPPORTED_EXTS, deduplicate_raw_jpg
+from photo_grouping import detect_burst_groups
+from photo_metrics import append_metrics, summarize_timings, timing_record
+import photo_preferences
+from photo_previews import _encode_focus_crop, _encode_thumbnail, _read_image, _read_review_image
+from photo_thresholds import THRESHOLDS_CACHE_KEY
+from photo_workflow import read_job, save_job, export_sidecars, export_photos, iter_analysis_jobs, project_subject_choices, project_favorites
 from wildlife_focus import WILDLIFE_PROFILES
 
 app = Flask(__name__,
@@ -28,10 +35,26 @@ app = Flask(__name__,
             static_folder=os.path.join(_get_base_dir(), 'static'))
 analyzer = PhotoAnalyzer()
 
-_ANALYSIS_CACHE_VERSION = "2026.12.07-v9"
-_JOB_PATH = Path(_get_base_dir()) / "projects" / "jobs" / "latest.json"
+def _base_model_key():
+    fingerprint = sha256()
+    for file, available in analyzer.base_model_files().items():
+        fingerprint.update(f"{file.name}:{available}:".encode())
+        try:
+            with file.open("rb") as stream:
+                fingerprint.update(file_digest(stream, "sha256").digest())
+        except OSError:
+            fingerprint.update(b"missing")
+    return fingerprint.hexdigest()[:16]
+
+
+_ANALYSIS_CACHE_VERSION = f"2026.12.09-v13:{_base_model_key()}:{THRESHOLDS_CACHE_KEY}"
+_default_projects = (Path.home() / ".photo-cull" if getattr(sys, "frozen", False)
+                     else Path(_get_base_dir())) / "projects"
+_PROJECT_DIR = Path(os.environ.get("AI_CULL_PROJECT_DIR") or _default_projects)
+_JOB_PATH = _PROJECT_DIR / "jobs" / "latest.json"
 _job_lock = threading.Lock()
-_ANALYSIS_CACHE_DB = Path(_get_base_dir()) / "projects" / "analysis_cache.sqlite3"
+_export_lock = threading.Lock()
+_ANALYSIS_CACHE_DB = _PROJECT_DIR / "analysis_cache.sqlite3"
 _analysis_cache_lock = threading.Lock()
 _analysis_cache_conn = None
 
@@ -60,7 +83,7 @@ def _analysis_cache_connection():
         return _analysis_cache_conn or None
 
 
-def _analyze_cached(filepath, cache_variant):
+def _analyze_cached(filepath, cache_variant, *, timings=None):
     """按分析模式复用底层测量。返回 (result, cache_hit)。"""
     path = Path(filepath)
     stat = path.stat()
@@ -78,7 +101,7 @@ def _analyze_cached(filepath, cache_variant):
             except Exception:
                 pass
 
-    result = analyzer.analyze(path)
+    result = analyzer.analyze(path) if timings is None else analyzer.analyze(path, timings=timings)
     if result is not None and conn is not None:
         try:
             payload = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
@@ -93,6 +116,9 @@ def _analyze_cached(filepath, cache_variant):
 
 # 会话状态
 current_results = []
+_current_result_profile = "general"
+_PREFERENCE_VERSION = f"{photo_preferences.FEATURE_VERSION}:{_ANALYSIS_CACHE_VERSION}"
+_current_result_preference_version = None
 current_folder = ""
 current_files = []
 progress_state = {"running": False, "current": 0, "total": 0, "filename": ""}
@@ -100,63 +126,6 @@ _analysis_cancel_event = threading.Event()  # 分析取消信号
 _analysis_thread = None                      # 后台分析线程
 _partial_results = []                        # 线程安全的增量结果
 _partial_lock = threading.Lock()
-
-# 编码后的缩略图缓存：避免网格、胶片条、连拍面板反复解码同一原图。
-_thumb_cache = OrderedDict()
-_thumb_cache_lock = threading.Lock()
-_THUMB_CACHE_MAX = 128
-_THUMB_CACHE_BYTES_MAX = 96 * 1024 * 1024
-_thumb_cache_bytes = 0
-
-
-def _thumb_cache_get(key):
-    with _thumb_cache_lock:
-        value = _thumb_cache.get(key)
-        if value is not None:
-            _thumb_cache.move_to_end(key)
-        return value
-
-
-def _thumb_cache_put(key, value):
-    global _thumb_cache_bytes
-    with _thumb_cache_lock:
-        old = _thumb_cache.get(key)
-        if old is not None:
-            _thumb_cache_bytes -= len(old[0])
-        _thumb_cache[key] = value
-        _thumb_cache_bytes += len(value[0])
-        _thumb_cache.move_to_end(key)
-        while (len(_thumb_cache) > _THUMB_CACHE_MAX
-               or _thumb_cache_bytes > _THUMB_CACHE_BYTES_MAX):
-            _, removed = _thumb_cache.popitem(last=False)
-            _thumb_cache_bytes -= len(removed[0])
-
-
-def _encode_thumbnail(path, max_dim, quality):
-    """生成高质量缩略图并缓存 base64；文件变化后缓存自动失效。"""
-    stat = path.stat()
-    key = (str(path), stat.st_mtime_ns, stat.st_size, max_dim, quality)
-    cached = _thumb_cache_get(key)
-    if cached is not None:
-        return cached
-    img = _read_image(str(path))
-    if img is None:
-        return None
-    h, w = img.shape[:2]
-    if max(h, w) > max_dim:
-        scale = max_dim / max(h, w)
-        size = (max(1, round(w * scale)), max(1, round(h * scale)))
-        # INTER_AREA 缩小时比默认插值更清晰，也能减少摩尔纹。
-        img = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(
-        '.jpg', img,
-        [cv2.IMWRITE_JPEG_QUALITY, quality, cv2.IMWRITE_JPEG_OPTIMIZE, 1])
-    if not ok:
-        return None
-    value = (base64.b64encode(buf).decode(), img.shape[1], img.shape[0])
-    _thumb_cache_put(key, value)
-    return value
-
 
 def _collect_photos(folder):
     """单层扫描支持的照片并去除 RAW+JPG 配对中的 JPG。"""
@@ -343,7 +312,7 @@ def native_select_files():
             ("图片文件",
              "*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp "
              "*.arw *.cr2 *.cr3 *.dng *.nef *.orf *.pef *.raf *.rw2 *.srw "
-             "*.heic *.heif"),
+             "*.heic *.heif *.avif"),
             ("所有文件", "*.*"),
         ],
     )
@@ -382,9 +351,9 @@ def scan_files():
                      "count": len(photos), "photos": photos})
 
 
-def _run_analysis(files, strictness, profile="general", options=None):
+def _run_analysis(files, strictness, profile="general", options=None, metrics_batch=None):
     """在后台线程中运行分析，结果写入 _partial_results。"""
-    global current_results, _partial_results
+    global current_results, _partial_results, _current_result_profile, _current_result_preference_version
 
     analyzer.set_strictness(strictness)
     analyzer.set_profile(profile)
@@ -398,11 +367,20 @@ def _run_analysis(files, strictness, profile="general", options=None):
     except ValueError:
         workers = default_workers
 
+    records = []
+
+    def measured(path, variant):
+        stages = {}
+        started = time.perf_counter()
+        result, cache_hit = _analyze_cached(path, variant, timings=stages)
+        return result, cache_hit, time.perf_counter() - started, stages
+
+    measure = measured if metrics_batch is not None else _analyze_cached
     with ThreadPoolExecutor(max_workers=workers) as executor:
         model_version = analyzer.wildlife_focus.cache_variant(profile) if profile in WILDLIFE_PROFILES else ""
         if profile == "portrait":
-            model_version = FaceAI.portrait_model_key()
-        jobs = iter_analysis_jobs(executor, files, _analyze_cached, f"{strictness}:{profile}:{model_version}",
+            model_version = f"group-recovery-v2:{FaceAI.portrait_model_key()}"
+        jobs = iter_analysis_jobs(executor, files, measure, f"{strictness}:{profile}:{model_version}",
                                   workers, _analysis_cancel_event)
         for completed, (idx, path, future) in enumerate(jobs, 1):
             fname = str(path)
@@ -410,7 +388,9 @@ def _run_analysis(files, strictness, profile="general", options=None):
             progress_state["filename"] = path.name
 
             try:
-                raw, cache_hit = future.result()
+                raw, cache_hit, *timing = future.result()
+                if timing:
+                    records.append(timing_record(idx + 1, cache_hit, *timing))
                 if raw is None:
                     errors.append({"file": fname, "error": "无法解码照片"})
                     continue
@@ -440,15 +420,25 @@ def _run_analysis(files, strictness, profile="general", options=None):
 
     with _partial_lock:
         current_results = results
+        _current_result_profile = profile
+        _current_result_preference_version = _PREFERENCE_VERSION
         _partial_results = results
     progress_state["error_count"] = len(errors)
     progress_state["errors"] = errors
+    if records:
+        progress_state["timings"] = summarize_timings(records)
+        try:
+            append_metrics(_PROJECT_DIR / "metrics.jsonl", records, {
+                "batch": metrics_batch, "profile": profile, "strictness": strictness,
+            })
+        except OSError:
+            app.logger.warning("无法写入分析耗时", exc_info=True)
     return results
 
 
 def _run_job(files, strictness, profile, options, job):
     try:
-        _run_analysis(files, strictness, profile, options)
+        _run_analysis(files, strictness, profile, options, job.get("timestamp", "unknown"))
         job["status"] = "paused" if _analysis_cancel_event.is_set() else (
             "failed" if progress_state.get("error_count") else "complete")
         job["errors"] = progress_state.get("errors", [])
@@ -516,7 +506,7 @@ def _start_analysis():
         return jsonify({"error": "没有可分析的照片"}), 400
 
     job = {"files": [str(p.resolve()) for p in files], "folder": folder,
-           "strictness": strictness, "profile": profile, "options": options, "status": "running"}
+           "strictness": strictness, "profile": profile, "options": options, "status": "running", "timestamp": time.time_ns()}
     try:
         save_job(_JOB_PATH, job)
     except OSError as exc:
@@ -568,73 +558,40 @@ def cancel_analyze():
     return jsonify({"cancelled": True})
 
 
-def _read_image(filepath):
-    """读取图像文件，RAW 格式通过 rawpy 解码。返回 BGR numpy 数组或 None。"""
-    p = Path(filepath)
-    if p.suffix.lower() in RAW_EXTS:
-        try:
-            import rawpy
-            with rawpy.imread(str(p)) as raw:
-                try:
-                    thumb = raw.extract_thumb()
-                    if thumb.format == rawpy.ThumbFormat.JPEG:
-                        data = np.frombuffer(thumb.data, dtype=np.uint8)
-                        img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-                        if img is not None:
-                            return img
-                    elif thumb.format == rawpy.ThumbFormat.BITMAP:
-                        img = cv2.cvtColor(thumb.data, cv2.COLOR_RGB2BGR)
-                        if img is not None:
-                            return img
-                except Exception:
-                    pass
-                rgb = raw.postprocess(half_size=True, use_camera_wb=True,
-                                      output_bps=8, no_auto_bright=False)
-                return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        except Exception:
-            return None
-    try:
-        data = np.fromfile(filepath, dtype=np.uint8)
-        return cv2.imdecode(data, cv2.IMREAD_COLOR)
-    except Exception:
-        return None
-
-
 @app.route("/api/thumbnail")
 @app.route("/api/thumbnail/<path:filepath>")
 def thumbnail(filepath=None):
-    """返回图像的 base64 缩略图"""
-    p, err = _is_safe_image_path(filepath or request.args.get("file", ""))
-    if err:
-        return "", 404
-    try:
-        encoded = _encode_thumbnail(p, max_dim=720, quality=88)
-        if encoded is None:
-            return "", 404
-        payload, width, height = encoded
-        response = jsonify({"base64": payload, "width": width, "height": height})
-        response.headers["Cache-Control"] = "private, max-age=3600"
-        return response
-    except Exception:
-        return "", 404
+    return _thumbnail_response(filepath, 720, 88)
 
 
 @app.route("/api/thumbnail_full")
 @app.route("/api/thumbnail_full/<path:filepath>")
 def thumbnail_full(filepath=None):
-    """返回较大的 base64 预览图"""
-    p, err = _is_safe_image_path(filepath or request.args.get("file", ""))
+    return _thumbnail_response(filepath, 2048, 93)
+
+
+def _thumbnail_response(filepath, max_dim, quality):
+    path, err = _is_safe_image_path(filepath or request.args.get("file", ""))
     if err:
         return "", 404
     try:
-        encoded = _encode_thumbnail(p, max_dim=2048, quality=93)
-        if encoded is None:
-            return "", 404
-        payload, width, height = encoded
-        response = jsonify({"base64": payload, "width": width, "height": height})
-        response.headers["Cache-Control"] = "private, max-age=3600"
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size, stat.st_ino, max_dim, quality)
+        jpeg = request.args.get("format") == "jpeg"
+        etag = sha256(repr((key, jpeg)).encode("utf-8")).hexdigest()
+        if request.if_none_match.contains_weak(etag):
+            response = Response(status=304)
+        else:
+            encoded = _encode_thumbnail(path, key, max_dim, quality)
+            if encoded is None:
+                return "", 404
+            payload, width, height = encoded
+            response = (Response(payload, mimetype="image/jpeg") if jpeg else
+                        jsonify({"base64": base64.b64encode(payload).decode(), "width": width, "height": height}))
+        response.headers["Cache-Control"] = "private, no-cache"
+        response.set_etag(etag)
         return response
-    except Exception:
+    except (OSError, cv2.error):
         return "", 404
 
 
@@ -655,48 +612,29 @@ def _is_safe_image_path(filepath):
 @app.route("/api/image")
 @app.route("/api/image/<path:filepath>")
 def serve_image(filepath=None):
-    """直接提供原始图像文件或 RAW 解码后的 JPEG，用于图片查看器。"""
+    """直接提供原始图像文件，或为 RAW 和手机格式返回 JPEG，用于图片查看器。"""
     p, err = _is_safe_image_path(filepath or request.args.get("file", ""))
     if err:
         return "", 404
 
-    # 非 RAW：直接返回原始文件
-    if p.suffix.lower() not in RAW_EXTS:
+    if p.suffix.lower() not in RAW_EXTS | PHONE_EXTS:
         mime_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                     ".png": "image/png", ".webp": "image/webp",
-                    ".bmp": "image/bmp", ".tif": "image/tiff", ".tiff": "image/tiff",
-                    ".heic": "image/heic", ".heif": "image/heif"}
+                    ".bmp": "image/bmp", ".tif": "image/tiff", ".tiff": "image/tiff"}
         mime = mime_map.get(p.suffix.lower(), "image/jpeg")
         try:
             return send_file(str(p), mimetype=mime, conditional=True)
         except Exception:
             return "", 404
 
-    # RAW：解码后作为 JPEG 返回
     try:
         img = _read_image(str(p))
         if img is None:
             return "", 404
         _, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        from flask import Response
         return Response(buf.tobytes(), mimetype="image/jpeg")
     except Exception:
         return "", 404
-
-
-def _read_image_full(filepath):
-    """RAW 全分辨率解码（无缩略图，无 half_size）。慢但无损。"""
-    p = Path(filepath)
-    if p.suffix.lower() not in RAW_EXTS:
-        return _read_image(filepath)  # 非 RAW 直接返回原图
-    try:
-        import rawpy
-        with rawpy.imread(str(p)) as raw:
-            rgb = raw.postprocess(half_size=False, use_camera_wb=True,
-                                  output_bps=8, no_auto_bright=False)
-            return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    except Exception:
-        return None
 
 
 @app.route("/api/image_full")
@@ -707,380 +645,78 @@ def serve_image_full(filepath=None):
     if err:
         return "", 404
     try:
-        img = _read_image_full(str(p))
+        img = _read_review_image(p, p.stat())
         if img is None:
             return "", 404
         _, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 95])
-        from flask import Response
         return Response(buf.tobytes(), mimetype="image/jpeg")
     except Exception:
+        return "", 404
+
+
+@app.route("/api/focus_crop")
+@require_origin
+def focus_crop():
+    p, error = _is_safe_image_path(request.args.get("file", ""))
+    if error:
+        return "", 404
+    box = [request.args.get(name, type=float) for name in ("x", "y", "w", "h")]
+    if any(value is None or not math.isfinite(value) or not 0 <= value <= 1 for value in box):
+        return "", 400
+    x, y, w, h = box
+    if not w or not h or x + w > 1.00001 or y + h > 1.00001:
+        return "", 400
+    try:
+        cached = _encode_focus_crop(p, p.stat(), box)
+        if cached is None:
+            return "", 404
+        payload, pixels, source_pixels = cached
+        return jsonify({"base64": payload, "pixels": pixels, "source_pixels": source_pixels,
+                        "source": "raw_render" if p.suffix.lower() in RAW_EXTS else "original"})
+    except (OSError, cv2.error):
         return "", 404
 
 
 @app.route("/api/execute", methods=["POST"])
 @require_origin
 def execute():
-    """导出文件：支持拷贝/移动 + 按等级分类。
-
-    mode 参数:
-      - copy: 保留→精选/, 废弃→废片/ (拷贝)
-      - move: 保留→精选/, 废弃→废片/ (移动)
-      - organize_copy: 按等级拷贝到 A/B/C/D 子文件夹
-      - organize_move: 按等级移动到 A/B/C/D 子文件夹
-    """
-    global current_results, current_folder
-    data = request.get_json()
+    """Preview or execute file organization and RAW rating export."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "无效的导出请求"}), 400
     mode = data.get("mode", "copy")
+    if mode not in ("xmp", "copy", "move", "organize_copy", "organize_move"):
+        return jsonify({"error": "不支持的导出方式"}), 400
 
     results = data.get("results", current_results)
-    if not results or not current_folder:
-        return jsonify({"error": "no results"}), 400
+    if not isinstance(results, list) or not results or not current_folder:
+        return jsonify({"error": "当前项目没有可导出的照片"}), 400
+    allowed = {r.get("file") for r in current_results}
+    if any(not isinstance(r, dict) or not isinstance(r.get("file"), str)
+           or r["file"] not in allowed or Path(r["file"]).suffix.lower() not in SUPPORTED_EXTS
+           or ".." in Path(r["file"]).parts for r in results):
+        return jsonify({"error": "仅可导出当前项目照片"}), 400
+    if any(r.get("action", "discard") not in ("keep", "discard")
+           or r.get("grade", "C") not in ("A", "B", "C", "D") for r in results):
+        return jsonify({"error": "无效的评分或保留决定"}), 400
 
-    if mode == "xmp":
-        allowed = {r["file"] for r in current_results}
-        if any(r.get("file") not in allowed for r in results):
-            return jsonify({"error": "仅可导出当前项目照片"}), 400
-        return jsonify(export_sidecars(results, RAW_EXTS))
-
-    is_organize = mode.startswith("organize_")
-    is_move = mode in ("move", "organize_move")
-
-    if is_organize:
-        # 按等级分类：A/B/C/D 四个子文件夹
-        grade_dirs = {}
-        for g in ("A", "B", "C", "D"):
-            d = Path(current_folder) / g
-            d.mkdir(parents=True, exist_ok=True)
-            grade_dirs[g] = d
-        counts = {"A": 0, "B": 0, "C": 0, "D": 0}
-        for r in results:
-            src_str = r.get("file", "")
-            src_p, err = _is_safe_image_path(src_str)
-            if err:
-                continue
-            src = Path(src_p)
-            grade = r.get("grade", "C")
-            dest = grade_dirs.get(grade, grade_dirs["C"])
-            dst = dest / src.name
-            try:
-                if is_move:
-                    shutil.move(str(src), dst)
-                else:
-                    shutil.copy2(str(src), dst)
-                counts[grade] = counts.get(grade, 0) + 1
-            except shutil.SameFileError:
-                pass
-            except Exception as e:
-                app.logger.error(f"Failed {src}: {e}")
-        return jsonify({"mode": mode, "counts": counts, "total": sum(counts.values())})
-    else:
-        # 保留/废弃分类
-        keep_dir = Path(current_folder) / "精选"
-        discard_dir = Path(current_folder) / "废片"
-        keep_dir.mkdir(parents=True, exist_ok=True)
-        discard_dir.mkdir(parents=True, exist_ok=True)
-
-        kept, discarded = 0, 0
-        for r in results:
-            src_str = r.get("file", "")
-            src_p, err = _is_safe_image_path(src_str)
-            if err:
-                app.logger.warning(f"Skipping unsafe path in execute: {src_str} ({err})")
-                continue
-            src = Path(src_p)
-            dest = keep_dir if r.get("action") == "keep" else discard_dir
-            dst = dest / src.name
-            try:
-                if is_move:
-                    shutil.move(str(src), dst)
-                else:
-                    shutil.copy2(str(src), dst)
-                if r.get("action") == "keep":
-                    kept += 1
-                else:
-                    discarded += 1
-            except shutil.SameFileError:
-                pass
-            except Exception as e:
-                app.logger.error(f"Failed {src}: {e}")
-
-        report = {
-            "time": datetime.now().isoformat(),
-            "source": current_folder,
-            "mode": mode,
-            "kept": kept, "discarded": discarded,
-        }
-        report_path = Path(current_folder) / f"筛图报告_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        return jsonify({"kept": kept, "discarded": discarded, "report": str(report_path)})
-
-
-def _filename_sequence_key(fp):
-    """从文件名提取（前缀, 序号），用于连拍序列检测。"""
-    stem = Path(fp).stem.lower()
-    m = re.search(r'^(.*?)(\d+)$', stem)
-    if m:
-        return m.group(1), int(m.group(2))
-    return stem, 0
-
-
-def detect_burst_groups(results, time_gap_seconds=2, profile="general", sensitivity="normal"):
-    """用时间和视觉相似度建立连拍组，跨时间的相似组供人工比较。"""
-    entries = []
-    for i, row in enumerate(results):
-        phash = row.get("phash")
-        if not isinstance(phash, str) or not phash or not all(c in "0123456789abcdefABCDEF" for c in phash):
-            continue
-        dt = None
-        if row.get("exif_datetime"):
-            try:
-                dt = datetime.fromisoformat(row["exif_datetime"])
-                if dt.tzinfo is not None:
-                    dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
-            except (TypeError, ValueError, OverflowError):
-                pass
-        directory = Path(row["file"]).parent
-        prefix, sequence = _filename_sequence_key(row["file"])
-        entries.append((i, dt, directory, prefix, sequence, phash))
-    entries.sort(key=lambda e: (e[1] is None, e[1] or datetime.max, e[2], e[3], e[4]))
-    profile_gap = {"event": 3.0, "wildlife": 1.5, "bird": 1.5}.get(profile, time_gap_seconds)
-    close_hash, timed_hash = {
-        "low": (5, 13), "normal": (8, 18), "high": (11, 23),
-    }.get(sensitivity, (8, 18))
-
-    def pair_kind(left, right):
-        _, time_a, dir_a, prefix_a, seq_a, hash_a = left
-        _, time_b, dir_b, prefix_b, seq_b, hash_b = right
-        if time_a is not None and time_b is not None:
-            nearby = abs((time_b - time_a).total_seconds()) <= profile_gap
-        else:
-            nearby = dir_a == dir_b and prefix_a == prefix_b and 0 < abs(seq_a - seq_b) <= 3
-        distance = hamming_distance(hash_a, hash_b)
-        if nearby and distance <= timed_hash:
-            return "burst"
-        if distance <= close_hash:
-            return "similar"
-        return None
-
-    # 每张照片都必须与组内现有成员匹配，防止相似度沿长序列传递。
-    # 保持原来的 30 张候选范围，也为每组比较量设置上限。
-    lookahead = 30
-    membership = {}
-    groups = []
-    for position, entry in enumerate(entries):
-        candidates = dict.fromkeys(membership[p] for p in range(position - 1,
-                                    max(-1, position - lookahead), -1))
-        for group_index in candidates:
-            members, kind = groups[group_index]
-            if len(members) >= lookahead:
-                continue
-            matches = [pair_kind(other, entry) for other in members]
-            if all(matches):
-                members.append(entry)
-                if "similar" in matches:
-                    groups[group_index] = (members, "similar")
-                break
-        else:
-            group_index = len(groups)
-            groups.append(([entry], "burst"))
-        membership[position] = group_index
-
-    group_id = 0
-    for members, kind in groups:
-        if len(members) < 2:
-            continue
-        group_id += 1
-        member_indices = [entry[0] for entry in members]
-        grp_results = [(idx, results[idx]) for idx in member_indices]
-
-        comparable_focus = {
-            (r["subject_focus"]["source"], tuple(region["measured_on"] for region in r["subject_focus"]["regions"]))
-            for _, r in grp_results if r.get("subject_focus", {}).get("detail_ratio") is not None
-        }
-        use_focus = len(comparable_focus) == 1 and all(
-            r.get("subject_focus", {}).get("detail_ratio") is not None for _, r in grp_results)
-
-        def _best_key(item):
-            _idx, r = item
-            faces = r.get("faces", [])
-            # 闭眼惩罚：有高置信度闭眼 → -1000
-            closed_penalty = 0
-            best_face_quality = 0
-            for f in faces:
-                if f.get("ocec_is_closed") and f.get("ocec_consensus") == "high":
-                    closed_penalty -= 1000
-                best_face_quality = max(best_face_quality, f.get("face_sharpness", 0))
-            focus = r.get("subject_focus", {})
-            wildlife = profile in ("wildlife", "bird")
-            verified_eye = wildlife and focus.get("evidence") == "eye" and focus.get("status") == "sharp"
-            return (
-                r.get("grade") != "D",   # 先确保可用照片优于硬缺陷照片
-                verified_eye,
-                round(focus["detail_ratio"] * 10) if verified_eye else 0,
-                r.get("category") == "selected",
-                closed_penalty,           # 睁眼优先（0 > -1000）
-                round(r["subject_focus"]["detail_ratio"] * 5) if use_focus else 0,
-                best_face_quality,        # 最佳人脸清晰度
-                r.get("face_count", 0),   # 人脸数量
-                r.get("ai_score", 0),     # AI 总分
-            )
-
-        ranked_results = sorted(grp_results, key=_best_key, reverse=True)
-        best_idx_info = ranked_results[0]
-        ranks = {orig_idx: rank for rank, (orig_idx, _) in enumerate(ranked_results, 1)}
-
-        for orig_idx, _ in grp_results:
-            is_best = (orig_idx == best_idx_info[0])
-            results[orig_idx]["burst_group_id"] = group_id
-            results[orig_idx]["burst_group_size"] = len(member_indices)
-            results[orig_idx]["burst_group_rank"] = ranks[orig_idx]
-            results[orig_idx]["burst_group_best"] = is_best
-            results[orig_idx]["burst_group_kind"] = kind
-            if kind == "similar":
-                continue
-            if is_best:
-                r = results[orig_idx]
-                # 同组第一不等于绝对好片：硬缺陷仍保留 D，其余最低提升到 B。
-                # 避免“连拍组最佳”掩盖闭眼、严重模糊等真实问题。
-                if r.get("grade") != "D" and r.get("category") == "selected":
-                    if r.get("grade") == "C":
-                        r["grade"] = "B"
-                    r["action"] = "keep"
-                reasons = r.get("reasons", [])
-                if "同组最佳" not in reasons:
-                    reasons.insert(0, "同组最佳")
-                r["reasons"] = reasons
-            else:
-                r = results[orig_idx]
-                if r.get("action") == "keep" and r.get("category") in ("focus_review", "closed_eyes_review"):
-                    continue
-                r["grade"] = "C" if r.get("grade") not in ("D",) else "D"
-                r["action"] = "discard"
-                reasons = r.get("reasons", [])
-                if reasons == ["正常"]:
-                    reasons = []
-                if "同组相似" not in reasons:
-                    reasons.insert(0, "同组相似")
-                r["reasons"] = reasons
-
-    return results
-
-
-def _build_llm_prompt(result):
-    """构建发送给云端 LLM 评审的结构化提示词。"""
-    ct_labels = {
-        "portrait": "人像", "group_photo": "合影", "casual_portrait": "生活人像",
-        "animal": "动物", "people_animal": "人与动物",
-        "landscape": "风景", "architecture": "建筑", "night": "夜景",
-        "macro": "微距", "document": "文档", "flat_empty": "空镜/纯色", "general": "通用",
-    }
-    ct = result.get("content_type", "general")
-    ct_label = ct_labels.get(ct, ct)
-
-    cat = result.get("category", "selected")
-    cat_labels = {
-        "selected": "精选", "poor": "较差", "blurred": "模糊",
-        "closed_eyes": "闭眼", "overexposed": "过曝", "underexposed": "欠曝",
-        "duplicates": "重复", "empty": "空镜", "waste": "废片",
-    }
-    lines = [
-        "你是一位专业摄影评审。请根据以下技术分析数据对照片进行评分。",
-        "",
-        f"内容类型: {ct_label}",
-        f"缺陷分类: {cat_labels.get(cat, cat)}",
-        f"AI评分: {result.get('ai_score', 0)}/100",
-        f"当前等级: {result.get('grade', 'N/A')}",
-        f"星级: {result.get('stars', 0) or 0}/5",
-        f"清晰度: {result.get('sharpness', 0)}/100",
-        f"亮度: {result.get('brightness', 0)}/255",
-        f"人脸数: {result.get('face_count', 0)}",
-        f"构图分: {result.get('comp_score', 0)}/25",
-        f"色彩分: {result.get('color_score', 0)}/20",
-        f"对比度分: {result.get('contrast_score', 0)}/20",
-        f"尺寸: {result.get('width', 0)}x{result.get('height', 0)}",
-    ]
-
-    reasons = result.get("reasons", [])
-    if reasons and reasons != ["正常"]:
-        lines.append(f"检测到的问题: {', '.join(reasons)}")
-
-    exp = result.get("exposure_analysis")
-    if exp and exp.get("verdict") != "normal":
-        lines.append(f"曝光问题: {exp.get('verdict')} ({exp.get('severity', '')})")
-
-    if result.get("empty_scene", {}).get("is_empty"):
-        lines.append("判定为空镜/无主体照片")
-
-    lines.extend([
-        "",
-        "请给出:",
-        "1. 等级 (A优秀/B良好/C一般/D废片)",
-        "2. 简短理由 (50字以内)",
-        "3. 是否同意AI判定 (agree/disagree)",
-        "4. 改进建议 (可选, 30字以内)",
-        "",
-        "请以JSON格式回复: {\"grade\": \"A\", \"reasoning\": \"...\", \"agreement\": \"agree\", \"suggestion\": \"...\"}",
-    ])
-    return "\n".join(lines)
-
-
-def _call_cloud_llm(prompt, image_b64):
-    """调用云端 LLM API。支持 OpenAI 兼容和 Anthropic 端点。"""
-    api_key = os.environ.get("AI_CULL_LLM_API_KEY", "")
-    api_url = os.environ.get("AI_CULL_LLM_API_URL", "https://api.openai.com/v1/chat/completions")
-    model = os.environ.get("AI_CULL_LLM_MODEL", "gpt-4o")
-
-    if not api_key:
-        return None, "未配置 AI_CULL_LLM_API_KEY"
-
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-
-    if "anthropic" in api_url:
-        payload = {
-            "model": model,
-            "max_tokens": 256,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image", "source": {
-                        "type": "base64",
-                        "media_type": "image/jpeg",
-                        "data": image_b64,
-                    }},
-                ],
-            }],
-        }
-    else:
-        payload = {
-            "model": model,
-            "max_tokens": 256,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
-                ],
-            }],
-        }
-
-    try:
-        import urllib.request
-        req = urllib.request.Request(api_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST")
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        content = body.get("choices", [{}])[0].get("message", {}).get("content", "")
-        # 尝试从响应中解析 JSON
+    preview = data.get("preview") is True
+    folder = Path(current_folder)
+    with _export_lock:
+        if mode == "xmp":
+            return jsonify(export_sidecars(results, RAW_EXTS, preview=preview))
+        report = export_photos(results, folder, mode, preview=preview)
+    if not preview and mode in ("copy", "move"):
         try:
-            return json.loads(content), None
-        except Exception:
-            return {"raw": content, "grade": "N/A", "reasoning": content[:100]}, None
-    except Exception as e:
-        return None, str(e)
+            now = datetime.now()
+            report_path = folder / f"筛图报告_{now.strftime('%Y%m%d_%H%M%S_%f')}.json"
+            with report_path.open("x", encoding="utf-8") as stream:
+                json.dump({"time": now.isoformat(), "source": current_folder, **report},
+                          stream, ensure_ascii=False, indent=2)
+            report["report"] = str(report_path)
+        except OSError as exc:
+            report["errors"].append({"file": str(folder), "error": f"保存导出报告失败：{exc}"})
+    return jsonify(report)
 
 
 @app.route("/api/llm_review", methods=["POST"])
@@ -1118,14 +754,137 @@ def llm_review():
     return jsonify({"llm_review": review})
 
 
+@app.route("/api/models")
+@require_origin
+def model_status():
+    return jsonify(analyzer.model_status())
+
+
 @app.route("/api/check_llm")
 def check_llm():
     """检查云端 LLM API 密钥是否已配置。"""
     return jsonify({"configured": bool(os.environ.get("AI_CULL_LLM_API_KEY", ""))})
 
 
+# ====== 本地复核偏好 ======
+
+@app.route("/api/preferences", methods=["GET", "POST"])
+@require_origin
+def review_preferences():
+    try:
+        if request.method == "GET":
+            return jsonify(photo_preferences.settings(_PROJECT_DIR, version=_PREFERENCE_VERSION))
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not (
+            set(data) == {"enabled"} and type(data["enabled"]) is bool or set(data) == {"reset"} and data["reset"] is True
+        ):
+            return jsonify({"error": "无效的偏好设置"}), 400
+        return jsonify(photo_preferences.settings(_PROJECT_DIR, version=_PREFERENCE_VERSION, **data))
+    except (OSError, sqlite3.Error):
+        app.logger.exception("无法读取或更新本地偏好")
+        return jsonify({"error": "无法访问本地偏好记录"}), 503
+
+
+@app.route("/api/preferences/choice", methods=["POST"])
+@require_origin
+def review_preference_choice():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or "value" not in data or not isinstance(data.get("file"), str):
+        return jsonify({"error": "无效的复核选择"}), 400
+    kind, value = data.get("kind"), data["value"]
+    valid = (kind == "decision" and value in (None, "keep", "discard", "technical_discard")
+             or kind == "favorite" and (value is None or value is True))
+    if not valid:
+        return jsonify({"error": "无效的复核选择"}), 400
+    with _partial_lock:
+        rows, profile = current_results, _current_result_profile
+        source_version = _current_result_preference_version
+    row = next((row for row in rows if row.get("file") == data["file"]), None)
+    if row is None:
+        return jsonify({"error": "当前批次没有此照片"}), 404
+    group = row.get("burst_group_id")
+    members = [peer for peer in rows if peer.get("burst_group_id") == group] if group else []
+    if kind == "favorite" and len(members) < 2:
+        return jsonify({"error": "当前照片没有可复核的分组"}), 400
+    try:
+        return jsonify(photo_preferences.record_choice(
+            _PROJECT_DIR, profile, row, members, kind, value,
+            version=_PREFERENCE_VERSION, source_version=source_version))
+    except (OSError, sqlite3.Error):
+        app.logger.exception("无法保存本地偏好")
+        return jsonify({"error": "无法保存本次选择"}), 503
+
+
+@app.route("/api/preferences/pair", methods=["POST"])
+@require_origin
+def review_preference_pair():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "无效的双图比较"}), 400
+    left, right, value = (data.get(name) for name in ("left", "right", "value"))
+    undo = data.get("undo")
+    blind = data.get("blind", False)
+    if type(blind) is not bool:
+        return jsonify({"error": "无效的比较模式"}), 400
+    allowed = ("left", "right", "tie", "skip") if blind else ("left", "right", "tie")
+    if not (isinstance(left, str) and isinstance(right, str) and left != right
+            and (value in allowed if undo is None else _valid_pair_undo(undo))):
+        return jsonify({"error": "无效的双图比较"}), 400
+    with _partial_lock:
+        rows, profile = current_results, _current_result_profile
+        source_version = _current_result_preference_version
+    if source_version != _PREFERENCE_VERSION:
+        return jsonify({"error": "请先重新分析此项目，以使用当前偏好版本"}), 409
+    pairs = {row["file"]: row for row in rows if row.get("file") in (left, right)}
+    if len(pairs) != 2:
+        return jsonify({"error": "当前批次没有该照片对"}), 404
+    primary, peer = pairs[left], pairs[right]
+    group = primary.get("burst_group_id")
+    if (not group or group != peer.get("burst_group_id")
+            or primary.get("burst_group_kind") != "burst" or peer.get("burst_group_kind") != "burst"
+            or not photo_preferences.comparable(primary, peer)):
+        return jsonify({"error": "这两张照片没有可比的连拍对焦证据"}), 422
+    members = [row for row in rows if row.get("burst_group_id") == group]
+    try:
+        return jsonify(photo_preferences.record_pair(
+            _PROJECT_DIR, profile, primary, peer, members, value, version=_PREFERENCE_VERSION, undo=undo, blind=blind))
+    except (OSError, sqlite3.Error):
+        app.logger.exception("无法保存双图偏好")
+        return jsonify({"error": "无法保存双图比较"}), 503
+
+
+def _valid_pair_undo(undo):
+    if not isinstance(undo, dict) or not isinstance(undo.get("revision"), str) or "previous" not in undo:
+        return False
+    previous = undo["previous"]
+    return previous is None or (
+        isinstance(previous, dict) and previous.get("result") in ("first", "second", "tie")
+        and isinstance(previous.get("revision"), str)
+    )
+
+
+@app.route("/api/preferences/recommendations")
+@require_origin
+def review_preference_recommendations():
+    with _partial_lock:
+        rows, profile = current_results, _current_result_profile
+        source_version = _current_result_preference_version
+    try:
+        if source_version != _PREFERENCE_VERSION:
+            return jsonify({"recommendations": {}, "diagnostics": {
+                row["burst_group_id"]: "old_version" for row in rows
+                if row.get("burst_group_id") and row.get("burst_group_kind") == "burst"
+            }})
+        diagnostics = {}
+        recommended = photo_preferences.recommendations(
+            _PROJECT_DIR, profile, rows, version=_PREFERENCE_VERSION, diagnostics=diagnostics)
+        return jsonify({"recommendations": recommended, "diagnostics": diagnostics})
+    except (OSError, sqlite3.Error, ValueError):
+        app.logger.exception("无法生成个性化推荐")
+        return jsonify({"recommendations": {}})
+
+
 # ====== 项目持久化 ======
-_PROJECT_DIR = Path(_get_base_dir()) / "projects"
 
 
 @app.route("/api/project/save", methods=["POST"])
@@ -1142,17 +901,21 @@ def project_save():
     if not results:
         return jsonify({"error": "no results to save"}), 400
     _PROJECT_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"{ts}_{name}.json"
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name))[:80].strip(" .") or "未命名"
+    filename = f"{ts}_{safe_name}.json"
     project = {
         "name": name, "folder": folder, "saved_at": datetime.now().isoformat(),
         "results": results, "total": len(results),
         "manual_overrides": manual_overrides,
         "reviewed_files": reviewed_files,
-        "calibration_version": 1,
+        "primary_faces": project_subject_choices(data.get("primary_faces"), results),
+        "group_favorites": project_favorites(data.get("group_favorites"), results),
+        "profile": _current_result_profile,
+        "preference_version": _current_result_preference_version,
+        "calibration_version": 2,
     }
-    (_PROJECT_DIR / filename).write_text(
-        json.dumps(project, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_job(_PROJECT_DIR / filename, project)
     return jsonify({"saved": True, "filename": filename})
 
 
@@ -1188,15 +951,21 @@ def project_load(filename):
         return jsonify({"error": "project not found"}), 404
     try:
         p = json.loads(fp.read_text(encoding="utf-8"))
-        global current_results, current_folder, current_files
-        current_results = p.get("results", [])
-        current_folder = p.get("folder", "")
-        current_files = [r["file"] for r in current_results if r.get("file")]
+        global current_results, current_folder, current_files, _current_result_profile, _current_result_preference_version
+        with _partial_lock:
+            current_results = p.get("results", [])
+            current_folder = p.get("folder", "")
+            current_files = [r["file"] for r in current_results if r.get("file")]
+            _current_result_preference_version = p.get("preference_version")
+            profile = p.get("profile")
+            _current_result_profile = profile if profile in ("general", "portrait", "event", *WILDLIFE_PROFILES) else "general"
         return jsonify({
             "loaded": True, "name": p.get("name"), "folder": current_folder,
-            "total": len(current_results), "results": current_results,
+            "total": len(current_results), "results": current_results, "profile": _current_result_profile,
             "manual_overrides": p.get("manual_overrides", {}),
             "reviewed_files": p.get("reviewed_files", []),
+            "primary_faces": project_subject_choices(p.get("primary_faces"), current_results),
+            "group_favorites": project_favorites(p.get("group_favorites"), current_results),
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500

@@ -19,9 +19,13 @@ let state = {
     reviewIndex: -1,       // index into filtered results
     reviewResults: [],     // current filtered results for review nav
     selectedIndex: -1,     // selected filmstrip item index
-    reviewMode: 'grid',   // 'grid' (主页面) or 'detail' (精筛)
     totalSize: 0,          // total bytes of all photos
     manualOverrides: {},   // {file: {grade, action}} — human changes
+    primaryFaces: new Map(),
+    groupFavorites: new Set(),
+    preferenceSettings: null,
+    preferenceRecommendations: {},
+    preferenceDiagnostics: {},
     reviewedFiles: new Set(),
     llmConfigured: false,  // whether cloud LLM API key is set
     previewOpen: false,    // fullscreen preview overlay active
@@ -57,11 +61,10 @@ function switchView(name) {
     headerTitle.textContent = '';
 
     document.body.style.overflow = 'hidden';
-    const rv = document.getElementById('viewReview');
-    if (rv) rv.classList.remove('mode-grid', 'mode-detail');
 
     if (name === 'workbench') {
         headerTitle.textContent = '工作台';
+        document.getElementById('reviewTimings').hidden = true;
         updateWorkbenchView();
     }
     if (name === 'review') {
@@ -209,6 +212,8 @@ async function projectSave({quiet = false} = {}) {
                 results: state.results,
                 folder: state.folder,
                 manual_overrides: state.manualOverrides,
+                primary_faces: Object.fromEntries(state.primaryFaces),
+                group_favorites: [...state.groupFavorites],
                 reviewed_files: Array.from(state.reviewedFiles),
             }),
         });
@@ -221,10 +226,20 @@ async function projectSave({quiet = false} = {}) {
 
 async function projectLoad(filename) {
     try {
+        await preferenceWrites;
         const resp = await fetch(`/api/project/load/${encodeURIComponent(filename)}`);
         const data = await resp.json();
         if (data.error) { showToast('加载失败: ' + data.error); return; }
         state.results = data.results || [];
+        if (data.profile) {
+            state.profile = data.profile;
+            document.getElementById('shootProfile').value = data.profile;
+            updatePreferenceControls();
+        }
+        state.preferenceRecommendations = {};
+        state.preferenceDiagnostics = {};
+        skippedPairs.clear();
+        await refreshPreferenceRecommendations();
         state.folder = data.folder || '';
         const overrides = data.manual_overrides || {};
         const reviewed = new Set(data.reviewed_files || []);
@@ -233,6 +248,8 @@ async function projectLoad(filename) {
             filenameCounts.set(r.filename, (filenameCounts.get(r.filename) || 0) + 1);
         }
         state.manualOverrides = {};
+        state.primaryFaces = new Map(Object.entries(data.primary_faces || {}));
+        state.groupFavorites = new Set(data.group_favorites || []);
         state.reviewedFiles = new Set();
         state.undoHistory = [];
         for (const r of state.results) {
@@ -313,7 +330,7 @@ async function selectFiles() {
     const input = document.createElement('input');
     input.type = 'file';
     input.multiple = true;
-    input.accept = 'image/*,.arw,.cr2,.cr3,.dng,.nef,.orf,.pef,.raf,.rw2,.srw,.heic,.heif';
+    input.accept = 'image/*,.arw,.cr2,.cr3,.dng,.nef,.orf,.pef,.raf,.rw2,.srw,.heic,.heif,.avif';
     input.onchange = (e) => {
         const paths = [...e.target.files].map(f => f.path).filter(Boolean);
         if (paths.length > 0) loadFiles(paths);
@@ -325,9 +342,14 @@ async function selectFiles() {
 async function loadFolder(folderPath) {
     state.folder = folderPath;
     state.results = [];
+    state.preferenceRecommendations = {};
+    state.preferenceDiagnostics = {};
+    skippedPairs.clear();
     state.photos = [];
     state.totalSize = 0;
     state.manualOverrides = {};
+    state.primaryFaces.clear();
+    state.groupFavorites.clear();
     state.undoHistory = [];
     state.reviewedFiles = new Set();
     state.reviewIndex = -1;
@@ -361,9 +383,14 @@ async function loadFolder(folderPath) {
 
 async function loadFiles(filePaths) {
     state.results = [];
+    state.preferenceRecommendations = {};
+    state.preferenceDiagnostics = {};
+    skippedPairs.clear();
     state.photos = [];
     state.totalSize = 0;
     state.manualOverrides = {};
+    state.primaryFaces.clear();
+    state.groupFavorites.clear();
     state.undoHistory = [];
     state.reviewedFiles = new Set();
     state.reviewIndex = -1;
@@ -444,15 +471,22 @@ async function startAnalyze(resume = false) {
     if (state.analyzing) return;
 
     state.analyzing = true;
+    await preferenceWrites;
     state.cancelRequested = false;
     state.results = [];
+    state.preferenceRecommendations = {};
+    state.preferenceDiagnostics = {};
+    skippedPairs.clear();
     state.grades = {A:0,B:0,C:0,D:0};
     state.manualOverrides = {};
+    state.primaryFaces.clear();
+    state.groupFavorites.clear();
     state.undoHistory = [];
     state.reviewedFiles = new Set();
 
     switchView('analyzing');
     document.getElementById('btnCancelAnalyze').style.display = '';
+    document.getElementById('reviewTimings').hidden = true;
     document.getElementById('progressPct').textContent = '0%';
     document.getElementById('progressCount').textContent = '0 / 0';
     document.getElementById('analysisProgress').value = 0;
@@ -561,6 +595,16 @@ async function startAnalyze(resume = false) {
                 document.getElementById('reviewedCount').textContent = '0';
                 state.reviewedFiles = new Set();
                 state.selectedIndex = -1;
+                const timingLine = document.getElementById('reviewTimings');
+                const timings = rd.progress?.timings;
+                timingLine.hidden = !timings?.total_ms;
+                if (timings?.total_ms) {
+                    const stages = [['单张总耗时', 'total_ms'], ['解码', 'decode_ms'],
+                        ['检测', 'detect_ms'], ['评分', 'score_ms']];
+                    timingLine.textContent = stages.filter(([, key]) => timings[key])
+                        .map(([name, key]) => `${name} P50 ${timings[key].p50} ms / P95 ${timings[key].p95} ms`)
+                        .join(' · ');
+                }
                 const cacheHits = (rd.progress && rd.progress.cache_hits) || 0;
                 const cacheText = cacheHits ? ` · 缓存加速 ${cacheHits} 张` : '';
                 const errorCount = (rd.progress && rd.progress.error_count) || 0;
@@ -568,6 +612,8 @@ async function startAnalyze(resume = false) {
                 showToast(`分析完成：${finalGrades.A}A ${finalGrades.B}B ${finalGrades.C}C ${finalGrades.D}D${cacheText}${errorText}`);
                 state.analyzing = false;
                 document.getElementById('btnCancelAnalyze').style.display = 'none';
+                await refreshPreferenceRecommendations();
+                updatePreferenceControls();
                 // Auto-save project
                 if (state.results.length) projectSave({quiet: true});
                 switchView('review');
@@ -591,6 +637,7 @@ function setStrictness(level) {
 
 function setProfile(profile) {
     state.profile = profile;
+    updatePreferenceControls();
     const labels = {general:'通用', portrait:'人像', event:'活动 / 婚礼', bird:'飞鸟 / 鸟类', wildlife:'野生动物'};
     showToast('拍摄类型已设为「' + (labels[profile] || profile) + '」');
 }
@@ -705,6 +752,8 @@ function getFilteredResults() {
         filtered = filtered.filter(hasClosedEye);
     } else if (f === 'eyes_review') {
         filtered = filtered.filter(r => (r.technical_category || r.category) === 'closed_eyes_review');
+    } else if (f === 'needs_review') {
+        filtered = filtered.filter(r => ['focus_review', 'closed_eyes_review'].includes(r.technical_category || r.category));
     } else if (f === 'dark') {
         filtered = filtered.filter(r => (r.brightness || 128) < 15 || (r.brightness || 128) > 245);
     } else if (f === 'underexposed') {
@@ -737,650 +786,26 @@ function getFilteredResults() {
     return filtered;
 }
 
-// ====== Filmstrip Rendering ======
-function renderFilmstrip() {
-    const strip = document.getElementById('reviewFilmstrip');
-    strip.innerHTML = '';
-
-    const filtered = getFilteredResults();
-    state.reviewResults = filtered;
-
-    if (filtered.length === 0) {
-        strip.innerHTML = '<div class="filmstrip-empty">无匹配照片</div>';
-        return;
-    }
-
-    // 断开旧 film observer
-    if (_filmObserver) { _filmObserver.disconnect(); _filmObserver = null; }
-
-    // 胶片条缩略图懒加载
-    _filmObserver = new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-            if (entry.isIntersecting) {
-                const img = entry.target;
-                const file = img.getAttribute('data-film-src');
-                if (file && img.src.startsWith('data:image/svg')) {
-                    _filmObserver.unobserve(img);
-                    _loadSingleThumb(img, file);
-                }
-            }
-        }
-    }, { rootMargin: '100px' });
-
-    for (let i = 0; i < filtered.length; i++) {
-        const r = filtered[i];
-        const item = createFilmstripItem(r, state.reviewResults.indexOf(r));
-        if (r.burst_group_id) {
-            const badge = document.createElement('span');
-            badge.className = 'filmstrip-group-badge';
-            badge.textContent = r.burst_group_size;
-            item.appendChild(badge);
-        }
-        const img = item.querySelector('img');
-        if (img && img.getAttribute('data-film-src')) {
-            _filmObserver.observe(img);
-        }
-        strip.appendChild(item);
-    }
-}
-
-function createFilmstripItem(r, idx) {
-    const div = document.createElement('div');
-    const effGrade = getEffectiveGrade(r);
-    const override = state.manualOverrides[r.file];
-    const overridden = !!override;
-    const isSimilar = override && override.reason === '同组相似';
-
-    div.className = `filmstrip-item grade-${effGrade}${overridden ? ' manual-override' : ''}${isSimilar ? ' similar-photo' : ''}`;
-    if (state.selectedIndex === idx) div.classList.add('active');
-    div.setAttribute('data-file', r.file);
-    div.setAttribute('data-idx', idx);
-    div.title = r.filename;
-    div.onclick = (e) => {
-        e.stopPropagation();
-        selectFilmstripItem(idx);
-    };
-
-    const img = document.createElement('img');
-    img.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="52" height="78" fill="%232a2a38"><rect width="52" height="78"/></svg>';
-    img.setAttribute('data-film-src', r.file);
-    div.appendChild(img);
-
-    // Mini indicator dots
-    const blurred = getFocusStatus(r) === 'blurred';
-    if ((r.face_count || 0) > 0) {
-        const dot = document.createElement('div');
-        dot.className = 'filmstrip-dot face';
-        div.appendChild(dot);
-    }
-    if (blurred) {
-        const dot = document.createElement('div');
-        dot.className = 'filmstrip-dot blur';
-        if ((r.face_count || 0) > 0) dot.style.right = '10px';
-        div.appendChild(dot);
-    }
-    if (r.exposure_analysis && r.exposure_analysis.verdict !== 'normal') {
-        const dot = document.createElement('div');
-        dot.className = 'filmstrip-dot exposure';
-        dot.style.right = ((r.face_count || 0) > 0 ? 10 : 3) + (blurred ? 7 : 0) + 'px';
-        div.appendChild(dot);
-    }
-    if (r.empty_scene && r.empty_scene.is_empty) {
-        const dot = document.createElement('div');
-        dot.className = 'filmstrip-dot empty';
-        dot.style.right = '10px';
-        dot.style.top = '10px';
-        div.appendChild(dot);
-    }
-    // Eye closed indicator
-    if (hasClosedEye(r)) {
-        const dot = document.createElement('div');
-        dot.className = 'filmstrip-dot eye-closed';
-        dot.style.right = '10px';
-        dot.style.bottom = '10px';
-        dot.title = '闭眼';
-        div.appendChild(dot);
-    }
-
-    return div;
-}
-
-function createFilmstripStack(group, startIdx) {
-    const stack = document.createElement('div');
-    const count = group.length;
-    // Stack container: first photo full width, rest peek 5px each from right
-    const itemW = 52;
-    const offsetPer = 5;
-    const totalW = itemW + (count - 1) * offsetPer + 14;
-    stack.className = 'filmstrip-stack';
-    stack.style.width = totalW + 'px';
-    stack.title = `同组 ${group[0].burst_group_id}: ${count} 张照片`;
-    stack.setAttribute('data-idx', startIdx);
-    stack.onclick = (e) => {
-        e.stopPropagation();
-        selectFilmstripItem(startIdx);
-    };
-
-    if (state.selectedIndex >= startIdx && state.selectedIndex < startIdx + count) {
-        stack.classList.add('active');
-    }
-
-    for (let i = 0; i < Math.min(count, 4); i++) {
-        const r = group[i];
-        const effGrade = getEffectiveGrade(r);
-        const div = document.createElement('div');
-        div.className = `filmstrip-item grade-${effGrade}`;
-        const img = document.createElement('img');
-        img.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="52" height="78" fill="%232a2a38"><rect width="52" height="78"/></svg>';
-        img.setAttribute('data-film-src', r.file);
-        div.appendChild(img);
-        stack.appendChild(div);
-    }
-
-    const label = document.createElement('div');
-    label.className = 'filmstrip-stack-label';
-    label.textContent = count;
-    stack.appendChild(label);
-
-    return stack;
-}
-
-function selectFilmstripItem(idx) {
-    if (!state.previewOpen) {
-        selectGridItem(idx);
-        return;
-    }
-    // In preview overlay: navigate
-    state.previewIndex = idx;
-    state.selectedIndex = idx;
-    const r = state.reviewResults[idx];
-    if (!r) return;
-    state.reviewedFiles.add(r.file);
-    loadPreviewImage(r);
-    updatePreviewUI(r);
-    updateBurstPanel(r);
-    updateReviewProgress();
-}
-
-function updateSidebar(r, idx) {
-    // Show detail section
-    document.getElementById('sidebarDetail').style.display = '';
-    document.getElementById('detailName').textContent = r.filename;
-    document.getElementById('detailNavPos').textContent = `${idx + 1} / ${state.reviewResults.length}`;
-
-    const effGrade = getEffectiveGrade(r);
-    const effAction = getEffectiveAction(r);
-    const override = state.manualOverrides[r.file];
-    const overridden = !!override;
-
-    // Metrics
-    const reasons = (r.reasons && r.reasons[0] !== '正常') ? r.reasons : [];
-    const metricsHtml = [
-        `<span class="detail-metric">⭐ AI: ${r.ai_score}</span>`,
-        `<span class="detail-metric">📐 全图清晰: ${r.sharpness}</span>`,
-        `<span class="detail-metric">💡 亮度: ${r.brightness}</span>`,
-        `<span class="detail-metric">🏷️ ${effGrade}${overridden ? '*' : ''}</span>`,
-        `<span class="detail-metric">👤 ${r.face_count || 0}</span>`,
-        `<span class="detail-metric">📏 ${r.width}x${r.height}</span>`,
-    ];
-    if (r.exposure_analysis) {
-        const e = r.exposure_analysis;
-        if (e.verdict === 'underexposed') {
-            const sevMap = {mild:'轻微', moderate:'中度', severe:'严重'};
-            metricsHtml.push(`<span class="detail-metric warn">⚠️ ${sevMap[e.severity]||''}欠曝</span>`);
-        } else if (e.verdict === 'overexposed') {
-            const sevMap = {mild:'轻微', moderate:'中度', severe:'严重'};
-            metricsHtml.push(`<span class="detail-metric warn">⚠️ ${sevMap[e.severity]||''}过曝</span>`);
-        }
-    }
-    if (r.empty_scene && r.empty_scene.is_empty) {
-        metricsHtml.push(`<span class="detail-metric warn">🏜️ 空镜</span>`);
-    }
-    if (r.burst_group_id) {
-        metricsHtml.push(`<span class="detail-metric">📸 同组${r.burst_group_size}张(#${r.burst_group_rank})</span>`);
-        if (r.burst_group_best) {
-            metricsHtml.push(`<span class="detail-metric" style="color:var(--green)">🏆 最佳</span>`);
-        }
-    }
-    if ((r.animals || []).some(a => a.class_name === 'bird' && a.focus_assessable === false)) {
-        metricsHtml.push('<span class="detail-metric warn">鸟体太小，清晰度需查看原图复核</span>');
-    }
-    if (override && override.reason === '同组相似') {
-        metricsHtml.push(`<span class="detail-metric warn">🔗 同组相似</span>`);
-    }
-    if (reasons.length) {
-        metricsHtml.push(`<span class="detail-metric warn">⚠️ ${reasons.join(', ')}</span>`);
-    }
-    // Content type chip
-    if (r.content_type) {
-        const ctIcons = {portrait:'👤 人像', group_photo:'👥 合影', casual_portrait:'🧑 生活',
-                         landscape:'🏔️ 风景', architecture:'🏛️ 建筑', night:'🌙 夜景',
-                         macro:'🔍 微距', document:'📄 文档', flat_empty:'⬜ 空镜', general:'📷 通用'};
-        const ctLabel = ctIcons[r.content_type] || r.content_type;
-        metricsHtml.push(`<span class="detail-metric ct-chip">${ctLabel}</span>`);
-    }
-    // Category chip
-    const catLabels = {
-        'selected':'⭐ 精选', 'poor':'🟡 较差', 'blurred':'🔴 主体模糊', 'focus_review':'🟡 对焦待复核',
-        'closed_eyes':'🔴 闭眼', 'overexposed':'🟠 过曝', 'underexposed':'🟣 欠曝',
-        'duplicates':'🔵 重复', 'empty':'🔷 空镜', 'waste':'⛔ 废片'
-    };
-    const cat = r.category || 'selected';
-    if (r.category && r.category !== 'selected') {
-        metricsHtml.push(`<span class="detail-metric warn">${catLabels[cat] || cat}</span>`);
-    }
-    if (r.is_batch_adjusted) {
-        metricsHtml.push(`<span class="detail-metric" style="color:var(--accent)" title="来自批次百分位调整">📊 批次调整</span>`);
-    }
-    // Per-face eye state detail (v5.3)
-    const faces = r.faces || [];
-    for (let fi = 0; fi < faces.length; fi++) {
-        const f = faces[fi];
-        const lbl = faces.length > 1 ? `人脸${fi + 1}` : '人脸';
-        let eyeStatus = '';
-        if (f.ocec_is_closed) {
-            eyeStatus = '🔴 闭眼';
-        } else if (f.ocec_consensus === 'high') {
-            eyeStatus = '🟢 睁眼';
-        } else if (f.ocec_open_score !== undefined) {
-            const score = f.ocec_open_score;
-            if (score >= 70) eyeStatus = '🟢 睁眼';
-            else if (score >= 40) eyeStatus = '🟡 半睁';
-            else eyeStatus = '🔴 闭眼';
-        } else {
-            const es = f.eye_score || 0;
-            if (es >= 70) eyeStatus = '🟢 睁眼';
-            else if (es >= 40) eyeStatus = '🟡 半睁';
-            else if (es > 0) eyeStatus = '🔴 闭眼';
-        }
-        if (eyeStatus) {
-            metricsHtml.push(`<span class="detail-metric">👁️ ${lbl}: ${eyeStatus}</span>`);
-        }
-    }
-    document.getElementById('detailMetrics').innerHTML = metricsHtml.join('');
-
-    // Grade buttons
-    document.querySelectorAll('.grade-btn').forEach(b => b.classList.remove('active'));
-    const activeGrade = document.querySelector(`.grade-btn.${effGrade}`);
-    if (activeGrade) activeGrade.classList.add('active');
-
-    // Keep/Discard buttons
-    const btnKeep = document.getElementById('btnKeep');
-    const btnDiscard = document.getElementById('btnDiscard');
-    if (effAction === 'keep') {
-        btnKeep.style.background = 'var(--green)'; btnKeep.style.color = '#000';
-        btnDiscard.style.background = 'var(--bg-card)'; btnDiscard.style.color = 'var(--text-secondary)';
-    } else {
-        btnKeep.style.background = 'var(--bg-card)'; btnKeep.style.color = 'var(--text-secondary)';
-        btnDiscard.style.background = 'var(--red)'; btnDiscard.style.color = '#fff';
-    }
-
-    // LLM review button: show if key configured and not empty/flat content
-    const ct = r.content_type || '';
-    const llmBtn = document.getElementById('btnLLMReview');
-    const llmResult = document.getElementById('llmResult');
-    if (state.llmConfigured && ct !== 'flat_empty' && ct !== 'document') {
-        llmBtn.style.display = '';
-    } else {
-        llmBtn.style.display = 'none';
-    }
-    llmResult.style.display = 'none';
-    llmResult.innerHTML = '';
-}
-
-// ====== Image Viewer (zoom/pan) ======
-const viewerState = {
-    scale: 1,
-    fitScale: 1,
-    translateX: 0,
-    translateY: 0,
-    naturalW: 0,
-    naturalH: 0,
-    isDragging: false,
-    dragStartX: 0,
-    dragStartY: 0,
-    lastTX: 0,
-    lastTY: 0,
-    loaded: false,
-};
-
-function getViewer() { return document.getElementById('imageViewer'); }
-function getViewerImg() { return document.getElementById('reviewMainImage'); }
-
-function viewerUpdateTransform() {
-    const img = getViewerImg();
-    img.style.transform = `translate(${viewerState.translateX}px, ${viewerState.translateY}px) scale(${viewerState.scale})`;
-    document.getElementById('viewerZoomPct').textContent = Math.round(viewerState.scale * 100) + '%';
-}
-
-function viewerFit() {
-    const viewer = getViewer();
-    if (!viewer || !viewerState.loaded) return;
-    const vw = viewer.clientWidth, vh = viewer.clientHeight;
-    if (!vw || !vh) { requestAnimationFrame(viewerFit); return; }
-    const iw = viewerState.naturalW, ih = viewerState.naturalH;
-    if (!iw || !ih) return;
-    viewerState.fitScale = Math.min(vw / iw, vh / ih, 1);
-    viewerState.scale = viewerState.fitScale;
-    viewerState.translateX = (vw - iw * viewerState.scale) / 2;
-    viewerState.translateY = (vh - ih * viewerState.scale) / 2;
-    viewerUpdateTransform();
-
-    // Preload adjacent images in background for instant navigation
-    setTimeout(() => preloadAdjacent(state.reviewIndex), 100);
-}
-
-function viewerActual() {
-    const viewer = getViewer();
-    if (!viewer || !viewerState.loaded) return;
-    const iw = viewerState.naturalW, ih = viewerState.naturalH;
-    viewerState.scale = 1;
-    viewerState.translateX = (viewer.clientWidth - iw) / 2;
-    viewerState.translateY = (viewer.clientHeight - ih) / 2;
-    viewerUpdateTransform();
-}
-
-function viewerZoomAt(cx, cy, delta) {
-    if (!viewerState.loaded) return;
-    const oldScale = viewerState.scale;
-    if (oldScale <= 0) return;
-    const newScale = Math.min(5, Math.max(0.1, oldScale * (1 + delta)));
-    if (newScale === oldScale) return;
-    const sc = newScale / oldScale;
-    viewerState.translateX = cx - (cx - viewerState.translateX) * sc;
-    viewerState.translateY = cy - (cy - viewerState.translateY) * sc;
-    viewerState.scale = newScale;
-    viewerUpdateTransform();
-}
-
-function viewerZoomIn() {
-    const v = getViewer();
-    if (v) viewerZoomAt(v.clientWidth / 2, v.clientHeight / 2, 0.25);
-}
-function viewerZoomOut() {
-    const v = getViewer();
-    if (v) viewerZoomAt(v.clientWidth / 2, v.clientHeight / 2, -0.2);
-}
-
-let _viewerLoadId = 0;
-
-function viewerLoadImage(r) {
-    const viewer = getViewer();
-    const img = getViewerImg();
-    const emptyEl = document.getElementById('reviewImageEmpty');
-
-    _viewerLoadId++;
-    const myLoadId = _viewerLoadId;
-    let fullLoaded = false;
-
-    // Reset state
-    viewerState.loaded = false;
-    viewerState.scale = 1;
-    viewerState.fitScale = 1;
-    viewerState.translateX = 0;
-    viewerState.translateY = 0;
-    viewerState.isDragging = false;
-    viewerState.naturalW = 0;
-    viewerState.naturalH = 0;
-
-    emptyEl.style.display = 'none';
-    viewer.style.display = '';
-    img.style.display = '';
-    img.style.transform = '';
-
-    const onReady = function() {
-        if (myLoadId !== _viewerLoadId) return;
-        viewerState.naturalW = img.naturalWidth;
-        viewerState.naturalH = img.naturalHeight;
-        viewerState.loaded = true;
-        viewerFit();
-        // Schedule adjacent preloads after this image is settled
-        setTimeout(() => preloadAdjacent(state.reviewIndex), 200);
-    };
-
-    // Phase 1: load thumbnail instantly for immediate interaction
-    img.onload = null;
-    img.onerror = null;
-    fetch(`/api/thumbnail_full?file=${encodeURIComponent(r.file)}`)
-        .then(resp => resp.json())
-        .then(data => {
-            if (myLoadId !== _viewerLoadId) return;
-            if (data.base64) {
-                img.src = 'data:image/jpeg;base64,' + data.base64;
-                // thumbnail is small — wait for it to decode, then fit
-                const onThumb = function() {
-                    if (myLoadId !== _viewerLoadId || fullLoaded) return;
-                    onReady();
-                };
-                if (img.decode) img.decode().then(onThumb, onThumb);
-                else onThumb();
-            }
-            // Phase 2: upgrade to full resolution in background
-            const full = new Image();
-            full.onload = function() {
-                if (myLoadId !== _viewerLoadId) return;
-                fullLoaded = true;
-                img.src = full.src;
-                if (img.decode) {
-                    img.decode().then(onReady, onReady);
-                } else {
-                    onReady();
-                }
-            };
-            full.src = `/api/image?file=${encodeURIComponent(r.file)}`;
-        })
-        .catch(() => {
-            if (myLoadId !== _viewerLoadId) return;
-            // Thumbnail failed — try full image directly
-            img.onload = function() {
-                if (myLoadId !== _viewerLoadId) return;
-                if (img.decode) img.decode().then(onReady, onReady);
-                else onReady();
-            };
-            img.onerror = function() {
-                if (myLoadId !== _viewerLoadId) return;
-                emptyEl.textContent = '图片加载失败';
-                emptyEl.style.display = '';
-                viewer.style.display = 'none';
-            };
-            img.src = `/api/image?file=${encodeURIComponent(r.file)}`;
-        });
-}
-
-function preloadAdjacent(idx) {
-    const results = state.reviewResults;
-    if (!results || results.length <= 1) return;
-    const nextIdx = (idx + 1) % results.length;
-    const prevIdx = (idx - 1 + results.length) % results.length;
-    [nextIdx, prevIdx].forEach(i => {
-        if (i !== idx) {
-            const r = results[i];
-            if (r && !r._preloaded) {
-                r._preloaded = true;
-                const pre = new Image();
-                pre.src = `/api/image?file=${encodeURIComponent(r.file)}`;
-            }
-        }
-    });
-}
-
-function viewerReset() {
-    _viewerLoadId++;
-    viewerState.loaded = false;
-    viewerState.scale = 1;
-    viewerState.fitScale = 1;
-    viewerState.translateX = 0;
-    viewerState.translateY = 0;
-    viewerState.isDragging = false;
-    const img = getViewerImg();
-    img.onload = null;
-    img.onerror = null;
-    img.src = '';
-    img.style.transform = '';
-    img.style.display = 'none';
-    const viewer = getViewer();
-    if (viewer) viewer.style.display = 'none';
-    document.getElementById('reviewImageEmpty').style.display = '';
-    document.getElementById('reviewImageEmpty').textContent = '点击下方缩略图查看照片';
-}
-
-// Viewer mouse/touch events
-function initViewer() {
-    const viewer = getViewer();
-    if (!viewer || viewer._viewerInited) return;
-    viewer._viewerInited = true;
-
-    // Mouse wheel zoom
-    viewer.addEventListener('wheel', (e) => {
-        if (!viewerState.loaded || viewerState.fitScale === 0) return;
-        e.preventDefault();
-        const rect = viewer.getBoundingClientRect();
-        const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
-        viewerZoomAt(cx, cy, e.deltaY > 0 ? -0.15 : 0.15);
-    }, { passive: false });
-
-    // Drag to pan
-    viewer.addEventListener('mousedown', (e) => {
-        if (e.button !== 0 || !viewerState.loaded) return;
-        viewerState.isDragging = true;
-        viewerState.dragStartX = e.clientX;
-        viewerState.dragStartY = e.clientY;
-        viewerState.lastTX = viewerState.translateX;
-        viewerState.lastTY = viewerState.translateY;
-        viewer.classList.add('dragging');
-        e.preventDefault();
-    });
-    document.addEventListener('mousemove', (e) => {
-        if (!viewerState.isDragging) return;
-        viewerState.translateX = viewerState.lastTX + (e.clientX - viewerState.dragStartX);
-        viewerState.translateY = viewerState.lastTY + (e.clientY - viewerState.dragStartY);
-        viewerUpdateTransform();
-    });
-    document.addEventListener('mouseup', () => {
-        if (viewerState.isDragging) {
-            viewerState.isDragging = false;
-            viewer.classList.remove('dragging');
-        }
-    });
-
-    // Double-click toggle fit/actual
-    viewer.addEventListener('dblclick', (e) => {
-        if (!viewerState.loaded || viewerState.fitScale === 0) return;
-        if (Math.abs(viewerState.scale - viewerState.fitScale) < 0.01) {
-            viewerActual();
-        } else {
-            viewerFit();
-        }
-    });
-
-    // Resize → re-fit
-    window.addEventListener('resize', () => {
-        if (viewerState.loaded && viewerState.fitScale > 0
-            && document.getElementById('viewReview').classList.contains('mode-detail')) {
-            viewerFit();
-        }
-    });
-}
-
-// ====== Mode Toggle ======
-function updateModeUI() {
-    const icon = document.getElementById('btnToggleModeIcon');
-    const label = document.getElementById('btnToggleModeLabel');
-    if (state.reviewMode === 'grid') {
-        icon.textContent = '⊞';
-        label.textContent = '网格';
-    } else {
-        icon.textContent = '▣';
-        label.textContent = '精筛';
-    }
-}
-
 function refreshReviewUI() {
     renderGrid();
     updateTopbarStats();
     updateReviewProgress();
 }
 
-function toggleReviewMode() {
-    const rv = document.getElementById('viewReview');
-    if (state.reviewMode === 'grid') {
-        state.reviewMode = 'detail';
-        updateModeUI();
-        rv.classList.remove('mode-grid');
-        rv.classList.add('mode-detail');
-        document.body.style.overflow = 'hidden';
-        const gridEl = document.getElementById('reviewGrid');
-        if (gridEl) gridEl.style.display = 'none';
-        renderFilmstrip();
-        if (state.selectedIndex >= 0 && state.reviewResults.length > 0) {
-            selectFilmstripItem(state.selectedIndex);
-        }
-    } else {
-        state.reviewMode = 'grid';
-        updateModeUI();
-        rv.classList.remove('mode-detail');
-        rv.classList.add('mode-grid');
-        document.body.style.overflow = 'auto';
-        const gridEl2 = document.getElementById('reviewGrid');
-        if (gridEl2) gridEl2.style.display = '';
-        viewerReset();
-        renderGrid();
-        renderFilmstrip();
-        if (state.selectedIndex >= 0 && state.reviewResults.length > 0) {
-            const r = state.reviewResults[state.selectedIndex];
-            if (r) updateSidebar(r, state.selectedIndex);
-        }
-    }
+const GRID_BATCH_SIZE = 40;
+
+function thumbnailUrl(file, large = false) {
+    return `/api/${large ? 'thumbnail_full' : 'thumbnail'}?format=jpeg&file=${encodeURIComponent(file)}`;
 }
 
-// ====== Grid Rendering (Flat Grid + Lazy Thumbnails — 筛图魔方风格) ======
-const GRID_BATCH_SIZE = 40;        // 每帧渲染卡片数（不阻塞主线程）
-let _thumbObserver = null;         // IntersectionObserver for thumbnails
-let _filmObserver = null;          // IntersectionObserver for filmstrip
-const THUMB_FETCH_LIMIT = 6;
-let _thumbFetchActive = 0;
-const _thumbFetchQueue = [];
-const _thumbDataCache = new Map();
-const _thumbPending = new Map();
-
-function _pumpThumbQueue() {
-    while (_thumbFetchActive < THUMB_FETCH_LIMIT && _thumbFetchQueue.length) {
-        const job = _thumbFetchQueue.shift();
-        _thumbFetchActive++;
-        job().finally(() => {
-            _thumbFetchActive--;
-            _pumpThumbQueue();
-        });
-    }
-}
-
-function _getThumbSrc(file) {
-    if (_thumbDataCache.has(file)) return Promise.resolve(_thumbDataCache.get(file));
-    if (_thumbPending.has(file)) return _thumbPending.get(file);
-
-    const pending = new Promise((resolve) => {
-        _thumbFetchQueue.push(async () => {
-            try {
-                const resp = await fetch(`/api/thumbnail?file=${encodeURIComponent(file)}`);
-                if (!resp.ok) return resolve('');
-                const data = await resp.json();
-                const src = data.base64 ? 'data:image/jpeg;base64,' + data.base64 : '';
-                if (src) {
-                    _thumbDataCache.set(file, src);
-                    // 限制浏览器内存；Map 按插入顺序淘汰旧项。
-                    if (_thumbDataCache.size > 240) {
-                        _thumbDataCache.delete(_thumbDataCache.keys().next().value);
-                    }
-                }
-                resolve(src);
-            } catch (e) {
-                resolve('');
-            }
-        });
-        _pumpThumbQueue();
-    }).finally(() => _thumbPending.delete(file));
-    _thumbPending.set(file, pending);
-    return pending;
+function setThumbnail(img, file) {
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.onerror = () => {
+        img.removeAttribute('src');
+        img.onerror = null;
+    };
+    img.src = thumbnailUrl(file);
 }
 
 function renderGrid() {
@@ -1388,8 +813,6 @@ function renderGrid() {
     grid.innerHTML = '';
     const eyeFilter = document.querySelector('[data-filter="eye_sharp"]');
     eyeFilter.hidden = !state.results.some(hasWildlifeFocus);
-
-    if (_thumbObserver) { _thumbObserver.disconnect(); _thumbObserver = null; }
 
     const filtered = getFilteredResults();
     // 每次渲染使用独立列表，旧的动画帧不能继续追加过期卡片。
@@ -1405,20 +828,6 @@ function renderGrid() {
         grid.innerHTML = '<div class="grid-empty"><p>没有符合条件的照片</p><button class="btn btn-ghost" onclick="applyReviewFilter(\'all\')">显示全部照片</button></div>';
         return;
     }
-
-    // 缩略图懒加载：卡片进入视口时才加载
-    _thumbObserver = new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-            if (entry.isIntersecting) {
-                const img = entry.target;
-                const file = img.getAttribute('data-grid-src');
-                if (file && img.src.startsWith('data:image/svg')) {
-                    _thumbObserver.unobserve(img);
-                    _loadSingleThumb(img, file);
-                }
-            }
-        }
-    }, { rootMargin: '400px' });
 
     // 分批渲染避免卡顿：每帧渲染 GRID_BATCH_SIZE 张
     _renderGridChunked(grid, state.reviewResults, 0);
@@ -1436,15 +845,6 @@ function _renderGridChunked(grid, filtered, startIdx) {
     if (endIdx < filtered.length) {
         requestAnimationFrame(() => _renderGridChunked(grid, filtered, endIdx));
     }
-}
-
-async function _loadSingleThumb(img, file) {
-    const src = await _getThumbSrc(file);
-    if (src && img.isConnected) img.src = src;
-}
-
-function _observeThumb(img) {
-    if (_thumbObserver) _thumbObserver.observe(img);
 }
 
 function createGridCard(r, idx) {
@@ -1465,11 +865,8 @@ function createGridCard(r, idx) {
     const img = document.createElement('img');
     img.className = 'rgrid-thumb';
     img.alt = '';
-    img.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="170" height="227" fill="%232a2a38"><rect width="170" height="227"/></svg>';
-    img.setAttribute('data-grid-src', r.file);
-    img.loading = 'lazy';
+    setThumbnail(img, r.file);
     div.appendChild(img);
-    _observeThumb(img);  // 进入视口时才加载缩略图
 
     // Overlay at bottom
     const overlay = document.createElement('div');
@@ -1549,14 +946,21 @@ function openPreviewOverlay(idx) {
 }
 
 function closePreviewOverlay() {
+    const file = state.previewResults[state.previewIndex]?.file;
     state.previewOpen = false;
     state.previewResults = [];
-    if (_previewRequest) _previewRequest.abort();
+    clearPreviewRequests();
     ++_previewLoadId;
+    const image = document.getElementById('previewMainImage');
+    image.onload = image.onerror = null;
+    image.removeAttribute('src');
+    setFocusReview(false);
     document.getElementById('previewOverlay').style.display = 'none';
     document.getElementById('viewReview').inert = false;
     document.querySelector('.header').inert = false;
     document.body.style.overflow = '';
+    state.selectedIndex = getFilteredResults().findIndex(photo => photo.file === file);
+    state.reviewIndex = state.selectedIndex;
     renderGrid();
     const focusTarget = document.querySelector('.rgrid-item.active') || document.querySelector('.rgrid-item');
     focusTarget?.focus({preventScroll: true});
@@ -1565,16 +969,317 @@ function closePreviewOverlay() {
 }
 
 let _previewLoadId = 0;
-let _previewRequest;
-let _previewFullRequested = false;
+let _previewOriginal;
+let _previewPrefetch;
+let _previewPrefetchTimer;
+let _focusReviewRequest;
 
-function loadPreviewImage(r) {
+const validFocusBox = box => Array.isArray(box) && box.length === 4 && box.every(Number.isFinite)
+    && box[0] >= 0 && box[1] >= 0 && box[2] > 0 && box[3] > 0
+    && box[0] + box[2] <= 1.00001 && box[1] + box[3] <= 1.00001;
+
+function reviewFaces(row) {
+    return (row?.faces || []).filter(face => validFocusBox(face.box) && Array.isArray(face.review_eyes))
+        .sort((a, b) => a.box[0] - b.box[0] || a.box[1] - b.box[1]);
+}
+
+function faceOverlap(a, b) {
+    const width = Math.max(0, Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]));
+    const height = Math.max(0, Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]));
+    const common = width * height;
+    return common / (a[2] * a[3] + b[2] * b[3] - common);
+}
+
+function matchReviewFace(box, faces, strict = true) {
+    if (!validFocusBox(box)) return -1;
+    const matches = faces.map((face, index) => ({index, overlap: faceOverlap(box, face.box)}))
+        .sort((a, b) => b.overlap - a.overlap);
+    if (!matches.length || matches[0].overlap < (strict ? .45 : .25)
+        || (matches[1] && matches[0].overlap - matches[1].overlap < .15)) return -1;
+    return matches[0].index;
+}
+
+function preferredReviewFace(row, faces) {
+    const chosen = matchReviewFace(state.primaryFaces.get(row.file), faces, false);
+    if (chosen >= 0) return chosen;
+    return faces.reduce((best, face, index) =>
+        best < 0 || face.box[2] * face.box[3] > faces[best].box[2] * faces[best].box[3] ? index : best, -1);
+}
+
+function focusRegions(row, faceIndex = -1) {
+    const face = reviewFaces(row)[faceIndex];
+    if (face) {
+        const regions = face.review_eyes.flatMap((box, slot) => validFocusBox(box)
+            ? [{label: slot === 0 ? '画面左眼' : '画面右眼', box, target: 'eye', slot, face}] : []);
+        regions.push({label: '面部', box: face.box, target: 'face', slot: 0, face});
+        return regions;
+    }
+    const focus = row?.subject_focus;
+    const options = [];
+    (focus?.regions || []).forEach((region, index) => {
+        const prefix = focus.source === 'face' ? `人脸 ${index + 1} · ` : '';
+        const label = {eye:'眼区', head:'头部', beak:'喙或鼻部', face:'面部',
+                       eyes:'面部', animal:'主体', person:'人物'}[region.measured_on] || '主体';
+        for (const [i, box] of (region.eye_boxes || []).entries()) {
+            if (validFocusBox(box)) options.push({label: `${prefix}眼区 ${i + 1}`, box, target: 'eye', slot: index * 2 + i});
+        }
+        if (validFocusBox(region.box)) {
+            options.push({label: prefix + label, box: region.box, target: region.measured_on, slot: index, measurement: region});
+        }
+    });
+    return options;
+}
+
+function setSelectOptions(select, items) {
+    select.replaceChildren(...items.map(([label, value]) => new Option(label, value)));
+}
+
+function setFocusReview(open, preservePeer = false) {
+    const panel = document.getElementById('focusReviewPanel');
+    const trigger = document.getElementById('previewFocusDetail');
+    const row = state.previewResults[state.previewIndex];
+    const faces = reviewFaces(row);
+    const regions = focusRegions(row, row ? preferredReviewFace(row, faces) : -1);
+    panel.hidden = !open || !regions.length;
+    trigger.setAttribute('aria-pressed', String(!panel.hidden));
+    document.getElementById('previewImageContainer').hidden = !panel.hidden;
+    if (open) clearPreviewPrefetch();
+    _focusReviewRequest?.abort();
+    if (panel.hidden) {
+        setBlindFocus(false);
+        activeFocusPair = null;
+        renderFocusPreference();
+        return;
+    }
+    const faceSelect = document.getElementById('focusReviewFace');
+    setSelectOptions(faceSelect, faces.map((_, index) => [`人脸 ${index + 1}`, index]));
+    faceSelect.value = preferredReviewFace(row, faces);
+    document.getElementById('focusReviewFaceLabel').hidden = faces.length < 2;
+    document.getElementById('focusReviewSaveFace').hidden = faces.length < 2;
+    document.getElementById('focusReviewResetFace').hidden = !state.primaryFaces.has(row.file);
+    const peers = state.results.filter(other => row.burst_group_id && other.file !== row.file
+        && row.burst_group_id === other.burst_group_id && (focusRegions(other).length || reviewFaces(other).length));
+    const select = document.getElementById('focusReviewPeer');
+    const previousPeer = select.value;
+    const previousFace = document.getElementById('focusReviewPeerFace').value;
+    setSelectOptions(select, [['单张查看', ''], ...peers.map(other => [other.filename, other.file])]);
+    document.getElementById('focusReviewPeerLabel').hidden = !peers.length;
+    const preferredFile = preferenceCandidate(state.results.filter(photo => photo.burst_group_id === row.burst_group_id));
+    select.value = (peers.find(peer => state.groupFavorites.has(peer.file))
+        || peers.find(peer => peer.file === preferredFile)
+        || peers.find(peer => peer.burst_group_best) || peers[0])?.file || '';
+    if (preservePeer && (previousPeer === '' || peers.some(peer => peer.file === previousPeer))) {
+        select.value = previousPeer;
+    }
+    updateFocusReviewRegions(preservePeer && previousPeer === select.value ? previousFace : null);
+}
+
+function updateFocusReviewRegions(confirmedPeer = null) {
+    const row = state.previewResults[state.previewIndex];
+    const select = document.getElementById('focusReviewRegion');
+    const regions = focusRegions(row, document.getElementById('focusReviewFace').selectedIndex);
+    const selected = reviewFaces(row)[document.getElementById('focusReviewFace').selectedIndex];
+    const saved = state.primaryFaces.get(row.file);
+    document.getElementById('focusReviewSaveFace').textContent = saved && selected
+        && faceOverlap(saved, selected.box) >= .95 ? '已设为主要人物' : '设为主要人物';
+    document.getElementById('focusReviewSaveFace').disabled = Boolean(saved && selected
+        && faceOverlap(saved, selected.box) >= .95);
+    const previous = select.selectedOptions[0]?.text;
+    setSelectOptions(select, regions.map((r, index) => [r.label, index]));
+    const same = regions.findIndex(region => region.label === previous);
+    if (same >= 0) select.selectedIndex = same;
+    updatePeerFace(confirmedPeer);
+}
+
+function updatePeerFace(confirmedPeer = null) {
+    const peer = state.results.find(row => row.file === document.getElementById('focusReviewPeer').value);
+    const faces = reviewFaces(peer);
+    const row = state.previewResults[state.previewIndex];
+    const selected = reviewFaces(row)[document.getElementById('focusReviewFace').selectedIndex];
+    const exact = state.primaryFaces.has(peer?.file) ? matchReviewFace(state.primaryFaces.get(peer.file), faces, false) : -1;
+    // A similar photo from another scene has no position-based association.
+    const suggested = exact >= 0 ? exact : row?.burst_group_kind !== 'similar'
+        ? matchReviewFace(selected?.box, faces) : -1;
+    const peerSelect = document.getElementById('focusReviewPeerFace');
+    setSelectOptions(peerSelect, [['请选择', ''], ...faces.map((_, index) => [`人脸 ${index + 1}`, index])]);
+    peerSelect.value = suggested < 0 ? '' : String(suggested);
+    const restored = confirmedPeer !== null && confirmedPeer !== '' && Boolean(faces[Number(confirmedPeer)]);
+    if (restored) peerSelect.value = confirmedPeer;
+    document.getElementById('focusReviewPeerFaceLabel').hidden = !faces.length;
+    document.getElementById('focusReviewMatchStatus').textContent = !faces.length ? '' : restored
+        ? '已手动选择对比人物' : exact >= 0
+        ? '使用对比照片已保存的人物'
+        : suggested >= 0 ? '按位置推荐，请核对人物' : '请确认对比照片中的人物';
+    loadFocusReview();
+}
+
+function changePrimaryFace(box) {
+    const row = state.previewResults[state.previewIndex];
+    const before = state.primaryFaces.get(row.file);
+    if (JSON.stringify(box) === JSON.stringify(before)) return;
+    state.undoHistory.push({file: row.file, primaryFace: before});
+    if (box) state.primaryFaces.set(row.file, box);
+    else state.primaryFaces.delete(row.file);
+    setFocusReview(true, true);
+    document.getElementById('focusReviewFace').focus({preventScroll: true});
+    showToast(box ? '已设为此照片的主要人物' : '已恢复自动选择人物');
+}
+
+function applyFocusReviewScale() {
+    const scale = Number(document.getElementById('focusReviewScale').value);
+    document.querySelectorAll('.focus-review-crop img').forEach(img => {
+        img.style.width = `${Number(img.dataset.pixels) * scale}px`;
+    });
+}
+
+function formatFocusEvidence(photo, target) {
+    const status = {sharp: '对焦清晰', blurred: '主体模糊', review: '对焦待复核',
+        unknown: '对焦证据不足'}[getFocusStatus(photo)];
+    const evidence = [status ? `整张判定：${status}` : ''];
+    if (target?.face) {
+        const eyes = {open: '此人睁眼', closed: '此人闭眼', review: '此人开合待复核',
+            unknown: '此人开合未知'}[target.face.portrait_eye_state];
+        const source = {crop: '裁切回补定位', full_frame: '整图定位'}[target.face.detection_source];
+        evidence.push(eyes, source);
+    }
+    const measurement = target?.measurement;
+    if (measurement) {
+        if (Number.isFinite(measurement.confidence)) {
+            evidence.push(`定位置信度 ${Math.round(measurement.confidence * 100)}%`);
+        }
+        if (measurement.stable === true) evidence.push('镜像位置一致');
+        if (measurement.stable === false) evidence.push('镜像位置有分歧');
+    }
+    return evidence.filter(Boolean).join(' · ');
+}
+
+function updateFocusEvidence(which, photo, target) {
+    const evidence = document.getElementById(`focusReview${which}Evidence`);
+    evidence.textContent = photo ? formatFocusEvidence(photo, target) : '';
+    evidence.hidden = !evidence.textContent;
+}
+
+function loadFocusReview() {
+    _focusReviewRequest?.abort();
+    const request = new AbortController();
+    _focusReviewRequest = request;
+    const row = state.previewResults[state.previewIndex];
+    const region = focusRegions(row, document.getElementById('focusReviewFace').selectedIndex)
+        [Number(document.getElementById('focusReviewRegion').value)];
+    const file = document.getElementById('focusReviewPeer').value;
+    const peer = state.results.find(other => other.file === file);
+    const peerFace = document.getElementById('focusReviewPeerFace').value;
+    const peerRegion = reviewFaces(peer).length && !peerFace ? undefined
+        : focusRegions(peer, peerFace === '' ? -1 : Number(peerFace))
+            .find(r => r.target === region?.target && r.slot === region?.slot);
+    const sameBurst = row?.burst_group_kind === 'burst' && peer?.burst_group_kind === 'burst'
+        && row.burst_group_id === peer.burst_group_id;
+    const key = sameBurst ? JSON.stringify([row.file, peer.file].sort()) : null;
+    if (blindFocus && blindFocus.key !== key) setBlindFocus(false);
+    const swapped = blindFocus && row.file !== blindFocus.shownA;
+    document.getElementById('focusReviewPeerPane').hidden = !peer;
+    focusBlindToggle.hidden = !sameBurst || !state.preferenceSettings?.enabled;
+    activeFocusPair = null;
+    renderFocusPreference();
+
+    async function paint(which, photo, target) {
+        const crop = document.getElementById(`focusReview${which}Crop`);
+        const caption = document.getElementById(`focusReview${which}Caption`);
+        crop.replaceChildren();
+        updateFocusEvidence(which, blindFocus ? null : photo, target);
+        if (!photo) return;
+        const blindLabel = which === 'Main' ? '图 A' : '图 B';
+        caption.textContent = blindFocus ? blindLabel : photo.filename;
+        if (!target) {
+            crop.textContent = which === 'Peer' && reviewFaces(photo).length && !peerFace
+                ? '选择对比人物后显示局部' : '没有对应测量区域';
+            return;
+        }
+        crop.textContent = '正在加载原图局部…';
+        try {
+            const [x, y, w, h] = target.box;
+            const params = new URLSearchParams({file: photo.file, x, y, w, h});
+            const response = await fetch(`/api/focus_crop?${params}`, {signal: request.signal});
+            if (!response.ok) throw new Error('局部图无法读取');
+            const data = await response.json();
+            if (request.signal.aborted) return;
+            const img = new Image();
+            img.alt = blindFocus ? blindLabel : target.label;
+            img.dataset.pixels = data.pixels;
+            img.src = 'data:image/jpeg;base64,' + data.base64;
+            await img.decode();
+            if (request.signal.aborted) return;
+            if (!blindFocus) caption.textContent = `${photo.filename} · ${data.source === 'raw_render' ? 'RAW 显影' : '原图'}${data.source_pixels > data.pixels ? '缩小' : ''}`;
+            crop.replaceChildren(img);
+            applyFocusReviewScale();
+            return true;
+        } catch {
+            if (!request.signal.aborted) crop.textContent = '局部图无法读取';
+        }
+    }
+
+    const panels = swapped ? [[peer, peerRegion], [row, region]] : [[row, region], [peer, peerRegion]];
+    Promise.all([paint('Main', ...panels[0]), paint('Peer', ...panels[1])]).then(loaded => {
+        if (request.signal.aborted || !loaded.every(Boolean) || !sameBurst) return;
+        activeFocusPair = {left: panels[0][0].file, right: panels[1][0].file, blind: Boolean(blindFocus)};
+        renderFocusPreference();
+    });
+}
+
+document.getElementById('previewFocusDetail').addEventListener('click', () =>
+    setFocusReview(document.getElementById('focusReviewPanel').hidden));
+document.getElementById('focusReviewRegion').addEventListener('change', loadFocusReview);
+document.getElementById('focusReviewFace').addEventListener('change', () => updateFocusReviewRegions());
+document.getElementById('focusReviewPeer').addEventListener('change', () => updatePeerFace());
+document.getElementById('focusReviewPeerFace').addEventListener('change', () => {
+    document.getElementById('focusReviewMatchStatus').textContent = '已手动选择对比人物';
+    loadFocusReview();
+});
+document.getElementById('focusReviewScale').addEventListener('change', applyFocusReviewScale);
+document.getElementById('focusReviewSaveFace').addEventListener('click', () => {
+    const row = state.previewResults[state.previewIndex];
+    const face = reviewFaces(row)[document.getElementById('focusReviewFace').selectedIndex];
+    if (face) changePrimaryFace(face.box);
+});
+document.getElementById('focusReviewResetFace').addEventListener('click', () => changePrimaryFace(undefined));
+
+function clearPreviewPrefetch(keepUrl) {
+    clearTimeout(_previewPrefetchTimer);
+    if (_previewPrefetch && _previewPrefetch.getAttribute('src') !== keepUrl) {
+        _previewPrefetch.removeAttribute('src');
+        _previewPrefetch = null;
+    }
+}
+
+function clearPreviewRequests(keepUrl) {
+    clearPreviewPrefetch(keepUrl);
+    if (_previewOriginal) {
+        _previewOriginal.onload = _previewOriginal.onerror = null;
+        _previewOriginal.removeAttribute('src');
+        _previewOriginal = null;
+    }
+}
+
+function prefetchPreviewNeighbor(id, direction) {
+    if (state.previewResults.length < 2 || !document.getElementById('focusReviewPanel').hidden) return;
+    _previewPrefetchTimer = setTimeout(() => {
+        if (!state.previewOpen || id !== _previewLoadId || _previewOriginal ||
+            !document.getElementById('focusReviewPanel').hidden) return;
+        const size = state.previewResults.length;
+        const next = state.previewResults[(state.previewIndex + direction + size) % size];
+        clearPreviewPrefetch();
+        _previewPrefetch = new Image();
+        _previewPrefetch.fetchPriority = 'low';
+        _previewPrefetch.src = thumbnailUrl(next.file, true);
+    }, 200);
+}
+
+function loadPreviewImage(r, direction = 1) {
     const img = document.getElementById('previewMainImage');
     const loading = document.getElementById('previewLoading');
     const myId = ++_previewLoadId;
-    if (_previewRequest) _previewRequest.abort();
-    _previewRequest = new AbortController();
-    _previewFullRequested = false;
+    const url = thumbnailUrl(r.file, true);
+    clearPreviewRequests(url);
     _resetZoom();
     loading.style.display = '';
     loading.textContent = '加载中…';
@@ -1584,33 +1289,28 @@ function loadPreviewImage(r) {
         loading.style.display = 'none';
         img.style.opacity = '1';
         drawFaceOverlays(r);
+        if (!_previewOriginal) prefetchPreviewNeighbor(myId, direction);
     };
-
-    fetch(`/api/thumbnail_full?file=${encodeURIComponent(r.file)}`, {signal: _previewRequest.signal})
-        .then(resp => resp.json())
-        .then(data => {
-            if (myId !== _previewLoadId || _previewRequest.signal.aborted) return;
-            if (data.base64) img.src = 'data:image/jpeg;base64,' + data.base64;
-            else requestFullPreview(r, myId);
-        })
-        .catch(() => {
-            if (myId === _previewLoadId) requestFullPreview(r, myId);
-        });
+    img.onerror = () => {
+        if (myId === _previewLoadId) requestFullPreview(r, myId);
+    };
+    img.src = url;
 }
 
 function requestFullPreview(r = state.previewResults?.[state.previewIndex], id = _previewLoadId) {
-    if (!r || _previewFullRequested) return;
-    _previewFullRequested = true;
-    const full = new Image();
+    if (!r || _previewOriginal) return;
+    clearPreviewPrefetch();
+    const full = _previewOriginal = new Image();
     full.onload = () => {
         if (id === _previewLoadId) {
-            _previewRequest.abort();
-            document.getElementById('previewMainImage').src = full.src;
+            const img = document.getElementById('previewMainImage');
+            img.onerror = null;
+            img.src = full.src;
         }
     };
     full.onerror = () => {
         if (id !== _previewLoadId) return;
-        _previewFullRequested = false;
+        _previewOriginal = null;
         const loading = document.getElementById('previewLoading');
         if (loading.style.display !== 'none') loading.textContent = '加载失败';
     };
@@ -1651,8 +1351,10 @@ function drawFaceOverlays(r) {
             ctx.strokeRect(ox + x * dw, oy + y * dh, w * dw, h * dh);
         }
         for (const f of faces) {
-            const fx = ox + (f.x || 0) * scale, fy = oy + (f.y || 0) * scale;
-            const fw = (f.w || 0) * scale, fh = (f.h || 0) * scale;
+            if (!f.box) continue;
+            const [x, y, w, h] = f.box;
+            const fx = ox + x * dw, fy = oy + y * dh;
+            const fw = w * dw, fh = h * dh;
             if (fw < 2 || fh < 2) continue;
             const isClosed = f.ocec_is_closed;
             ctx.strokeStyle = isClosed ? '#f87171' : '#34d399';
@@ -1782,7 +1484,50 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 });
 
+function renderRatingExplanation(row) {
+    const detail = row.ai_detail || {};
+    const folded = document.getElementById('previewRating');
+    if (folded.dataset.file !== row.file) {
+        folded.open = false;
+        folded.dataset.file = row.file;
+        document.getElementById('llmResult').hidden = true;
+    }
+    const lines = [];
+    const fields = [
+        ['清晰度', 'sharpness_score', 'sharpness'], ['亮度', 'brightness_score', 'brightness'],
+        ['主体', 'face_score', 'face'], ['构图', 'composition_score_sub', 'composition'],
+        ['色彩', 'color_score', 'color'], ['对比度', 'contrast_score', 'contrast'],
+    ];
+    for (const [label, value, weight] of fields) {
+        if (!Number.isFinite(detail[value])) continue;
+        const max = detail.weights_used?.[weight];
+        lines.push(`${label} ${detail[value]}${Number.isFinite(max) ? ' / ' + max : ''}`);
+    }
+    if (detail.tilt_penalty > 0) lines.push(`构图倾斜扣分（构图原始分） ${detail.tilt_penalty}`);
+    const bonusLabels = {
+        sharp_bonus: '清晰度加分', sharp_penalty: '清晰度扣分', face_bonus: '人脸质量加分',
+        face_penalty: '人脸质量扣分', face_size_bonus: '人脸面积加分',
+        face_size_penalty: '人脸面积扣分', exposure_penalty: '曝光扣分',
+    };
+    for (const [key, value] of Object.entries(detail.bonus_detail || {})) {
+        if (bonusLabels[key] && Number.isFinite(value)) lines.push(`${bonusLabels[key]} ${value}`);
+    }
+    if (Number.isFinite(row.subject_focus?.detail_ratio)) {
+        lines.push(`主体细节比 ${row.subject_focus.detail_ratio}`);
+    }
+    if (row.reasons?.length) lines.push(...row.reasons);
+    if (!lines.length) lines.push('此项目没有保存评分细节。');
+    document.getElementById('previewCloudReview').hidden = !state.llmConfigured;
+    const content = document.getElementById('previewRatingContent');
+    content.replaceChildren(...lines.map(text => {
+        const line = document.createElement('div');
+        line.textContent = text;
+        return line;
+    }));
+}
+
 function updatePreviewUI(r) {
+    renderRatingExplanation(r);
     const effGrade = getEffectiveGrade(r);
     const effAction = getEffectiveAction(r);
     const idx = state.previewIndex;
@@ -1792,6 +1537,7 @@ function updatePreviewUI(r) {
     document.getElementById('previewFilename').textContent = r.filename;
     document.getElementById('previewPos').textContent = `${idx + 1} / ${total}`;
     const tag = document.getElementById('previewFocusStatus');
+    document.getElementById('previewFocusDetail').hidden = !(focusRegions(r).length || reviewFaces(r).length);
     const focus = r.subject_focus;
     const status = getFocusStatus(r);
     const wildlifeLabel = {
@@ -1821,6 +1567,9 @@ function updatePreviewUI(r) {
 
     document.getElementById('previewBtnKeep').classList.toggle('active', effAction === 'keep');
     document.getElementById('previewBtnDiscard').classList.toggle('active', effAction === 'discard');
+    document.getElementById('previewResetDecision').hidden = !state.manualOverrides[r.file];
+    document.getElementById('previewPrevGroup').disabled = !adjacentReviewGroup(r, -1);
+    document.getElementById('previewNextGroup').disabled = !adjacentReviewGroup(r, 1);
 
     updateReviewProgress();
 }
@@ -1828,37 +1577,48 @@ function updatePreviewUI(r) {
 function updateBurstPanel(r) {
     const panel = document.getElementById('previewBurstPanel');
     const list = document.getElementById('previewBurstList');
-    if (!r.burst_group_id || r.burst_group_size < 2) {
+    const favoriteButton = document.getElementById('previewGroupFavorite');
+    const hasGroup = Boolean(r.burst_group_id && r.burst_group_size >= 2);
+    favoriteButton.hidden = !hasGroup;
+    favoriteButton.setAttribute('aria-pressed', state.groupFavorites.has(r.file));
+    if (!hasGroup) {
         panel.style.display = 'none';
         return;
     }
     panel.style.display = '';
-    panel.querySelector('.burst-panel-header').textContent = r.burst_group_kind === 'similar'
-        ? '相似照片 · 人工比较' : '连拍组对比';
+    const heading = r.burst_group_kind === 'similar' ? '相似照片 · 人工比较' : '连拍组对比';
+    const reason = {
+        insufficient_samples: '学习样本不足', overlap: '已排除重复样本', incomparable: '暂无可比对焦证据',
+        conflicting_signals: '偏好信号不一致', small_margin: '推荐差距较小', old_version: '重新分析后可用',
+    }[state.preferenceDiagnostics[r.burst_group_id]];
 
-    const members = state.results
-        .filter(sr => sr.burst_group_id === r.burst_group_id)
-        .sort((a, b) => (b.burst_group_best ? 1 : 0) - (a.burst_group_best ? 1 : 0));
+    const members = state.results.filter(sr => sr.burst_group_id === r.burst_group_id);
+    const preferredFile = preferenceCandidate(members);
+    panel.querySelector('.burst-panel-header').textContent = !preferredFile && reason && state.preferenceSettings?.enabled
+        && !members.some(photo => state.groupFavorites.has(photo.file)) ? `${heading} · ${reason}` : heading;
+    members.sort((a, b) => Number(state.groupFavorites.has(b.file)) - Number(state.groupFavorites.has(a.file))
+            || Number(b.file === preferredFile) - Number(a.file === preferredFile)
+            || Number(Boolean(b.burst_group_best)) - Number(Boolean(a.burst_group_best)));
 
     list.innerHTML = members.map(m => {
         const g = getEffectiveGrade(m);
         const isCurrent = m.file === r.file;
         const isBest = m.burst_group_best;
+        const favorite = state.groupFavorites.has(m.file);
         return `<button type="button" class="burst-panel-item${isCurrent ? ' active' : ''}${isBest ? ' best' : ''}" aria-pressed="${isCurrent}"
             data-burst-file="${escapeHtml(m.file)}">
             <img class="burst-panel-thumb" alt="" />
             <div class="burst-panel-info">
               <div class="burst-panel-fname">${escapeHtml(m.filename)}</div>
-              <span class="burst-panel-grade ${escapeHtml(g)}">${escapeHtml(g)} ${isBest ? '· 推荐' : ''}</span>
+              <span class="burst-panel-grade ${escapeHtml(g)}">${escapeHtml(g)}${isBest ? ' · AI 推荐' : ''}${favorite ? ' · 人工首选' : ''}${m.file === preferredFile ? ' · 偏好推荐' : ''}</span>
             </div>
           </button>`;
     }).join('');
 
-    list.querySelectorAll('.burst-panel-item').forEach(async item => {
+    list.querySelectorAll('.burst-panel-item').forEach(item => {
         const file = item.dataset.burstFile;
         item.addEventListener('click', () => switchBurstMember(file));
-        const src = await _getThumbSrc(file);
-        if (src && item.isConnected) item.querySelector('img').src = src;
+        setThumbnail(item.querySelector('img'), file);
     });
 }
 
@@ -1881,9 +1641,59 @@ function previewNavigate(dir) {
     const r = state.previewResults[ni];
     state.selectedIndex = state.reviewResults.findIndex(item => item.file === r.file);
     state.reviewedFiles.add(r.file);
-    loadPreviewImage(r);
+    loadPreviewImage(r, dir < 0 ? -1 : 1);
     updatePreviewUI(r);
     updateBurstPanel(r);
+    if (!document.getElementById('focusReviewPanel').hidden) setFocusReview(true);
+}
+
+function adjacentReviewGroup(row, direction) {
+    const groups = new Map();
+    const groupKey = photo => photo.burst_group_id ? `group:${photo.burst_group_id}` : `file:${photo.file}`;
+    for (const photo of state.reviewResults) {
+        const key = groupKey(photo);
+        const representative = groups.get(key);
+        if (!representative || state.groupFavorites.has(photo.file)
+            || (!state.groupFavorites.has(representative.file) && photo.burst_group_best)) {
+            groups.set(key, photo);
+        }
+    }
+    const keys = [...groups.keys()];
+    const index = keys.indexOf(groupKey(row));
+    return index < 0 ? null : groups.get(keys[index + direction]);
+}
+
+function previewNavigateGroup(direction) {
+    const row = state.previewResults[state.previewIndex];
+    const target = row && adjacentReviewGroup(row, direction);
+    if (target) switchBurstMember(target.file);
+}
+
+function previewToggleGroupFavorite() {
+    const row = state.previewResults[state.previewIndex];
+    if (!row?.burst_group_id || row.burst_group_size < 2) return;
+    const members = state.results.filter(photo => photo.burst_group_id === row.burst_group_id);
+    const previous = members.find(photo => state.groupFavorites.has(photo.file));
+    state.undoHistory.push({file: row.file, previousFavorite: previous?.file});
+    if (previous) state.groupFavorites.delete(previous.file);
+    if (previous?.file !== row.file) state.groupFavorites.add(row.file);
+    recordPreference(row.file, 'favorite', previous?.file === row.file ? null : true);
+    updateBurstPanel(row);
+}
+
+function previewResetDecision() {
+    const row = state.previewResults[state.previewIndex];
+    const previous = row && state.manualOverrides[row.file];
+    if (!previous) return;
+    state.undoHistory.push({file: row.file, prevOverride: previous});
+    delete state.manualOverrides[row.file];
+    recordPreference(row.file, 'decision', null);
+    updateStats();
+    updatePreviewUI(row);
+    updateBurstPanel(row);
+    document.getElementById(getEffectiveAction(row) === 'keep' ? 'previewBtnKeep' : 'previewBtnDiscard')
+        .focus({preventScroll: true});
+    showToast('已恢复 AI 建议');
 }
 
 function previewOverrideGrade(grade) {
@@ -1897,10 +1707,11 @@ function previewOverrideGrade(grade) {
     state.manualOverrides[r.file] = {
         grade, action: (grade === 'A' || grade === 'B') ? 'keep' : 'discard'
     };
+    recordPreference(r.file, 'decision', explicitDecision(state.manualOverrides[r.file]));
     state.reviewedFiles.add(r.file);
     updateStats();
     updatePreviewUI(r);
-    refreshGridAndFilmstrip();
+    updateBurstPanel(r);
 }
 
 function previewToggleKeep(action) {
@@ -1913,26 +1724,50 @@ function previewToggleKeep(action) {
     state.undoHistory.push({file: r.file, prevOverride});
     const existing = state.manualOverrides[r.file] || {};
     state.manualOverrides[r.file] = { grade: existing.grade || r.grade, action };
+    recordPreference(r.file, 'decision', explicitDecision(state.manualOverrides[r.file]));
     state.reviewedFiles.add(r.file);
     updateStats();
     updatePreviewUI(r);
-    refreshGridAndFilmstrip();
+    updateBurstPanel(r);
 }
 
 function previewUndo() {
     if (!state.undoHistory.length) return;
-    const entry = state.undoHistory.pop();
-    if (entry.prevOverride) {
+    const entry = state.undoHistory.at(-1);
+    if (entry.pair) {
+        queuePairFeedback(entry.pair, entry.undo);
+        return;
+    }
+    state.undoHistory.pop();
+    if (Object.hasOwn(entry, 'previousFavorite')) {
+        state.groupFavorites.delete(entry.file);
+        if (entry.previousFavorite) state.groupFavorites.add(entry.previousFavorite);
+        recordPreference(entry.previousFavorite || entry.file, 'favorite', entry.previousFavorite ? true : null);
+        if (state.previewOpen) updateBurstPanel(state.previewResults[state.previewIndex]);
+        showToast('已撤销组内首选');
+        return;
+    } else if (Object.hasOwn(entry, 'primaryFace')) {
+        if (entry.primaryFace) state.primaryFaces.set(entry.file, entry.primaryFace);
+        else state.primaryFaces.delete(entry.file);
+        if (state.previewOpen && !document.getElementById('focusReviewPanel').hidden) setFocusReview(true, true);
+        showToast('已撤销人物选择');
+        return;
+    } else if (entry.prevOverride) {
         state.manualOverrides[entry.file] = entry.prevOverride;
     } else {
         delete state.manualOverrides[entry.file];
     }
+    recordPreference(entry.file, 'decision', explicitDecision(entry.prevOverride));
     updateStats();
     if (state.previewOpen) {
         const r = state.previewResults[state.previewIndex];
-        if (r) updatePreviewUI(r);
+        if (r) {
+            updatePreviewUI(r);
+            updateBurstPanel(r);
+        }
+    } else {
+        renderGrid();
     }
-    refreshGridAndFilmstrip();
     showToast('已撤销');
 }
 
@@ -1946,15 +1781,12 @@ function previewTagDefect(defect) {
     state.undoHistory.push({file: r.file, prevOverride});
     const grade = defect === 'empty' ? 'D' : 'C';
     state.manualOverrides[r.file] = { grade, action: 'discard', reason: defect };
+    recordPreference(r.file, 'decision', explicitDecision(state.manualOverrides[r.file]));
     state.reviewedFiles.add(r.file);
     updateStats();
     updatePreviewUI(r);
-    refreshGridAndFilmstrip();
+    updateBurstPanel(r);
     showToast(`已标记: ${defect}`);
-}
-
-function refreshGridAndFilmstrip() {
-    renderGrid();
 }
 
 // ---- Init Preview Buttons ----
@@ -1962,6 +1794,10 @@ function initPreviewButtons() {
     document.getElementById('previewBtnClose').onclick = closePreviewOverlay;
     document.getElementById('previewBtnPrev').onclick = () => previewNavigate(-1);
     document.getElementById('previewBtnNext').onclick = () => previewNavigate(1);
+    document.getElementById('previewPrevGroup').onclick = () => previewNavigateGroup(-1);
+    document.getElementById('previewNextGroup').onclick = () => previewNavigateGroup(1);
+    document.getElementById('previewGroupFavorite').onclick = previewToggleGroupFavorite;
+    document.getElementById('previewResetDecision').onclick = previewResetDecision;
     document.getElementById('previewGradeA').onclick = () => previewOverrideGrade('A');
     document.getElementById('previewGradeB').onclick = () => previewOverrideGrade('B');
     document.getElementById('previewGradeC').onclick = () => previewOverrideGrade('C');
@@ -1998,15 +1834,6 @@ function selectGridItem(idx, scroll = true) {
     updateReviewProgress();
 }
 
-// ====== Navigation ======
-function navigateReview(direction) {
-    if (state.reviewResults.length === 0) return;
-    let newIdx = state.reviewIndex + direction;
-    if (newIdx < 0) newIdx = state.reviewResults.length - 1;
-    if (newIdx >= state.reviewResults.length) newIdx = 0;
-    selectFilmstripItem(newIdx);
-}
-
 function overrideGrade(grade) {
     if (state.reviewIndex < 0) return;
     const r = state.reviewResults[state.reviewIndex];
@@ -2019,6 +1846,7 @@ function overrideGrade(grade) {
         grade: grade,
         action: grade === 'A' || grade === 'B' ? 'keep' : 'discard',
     };
+    recordPreference(r.file, 'decision', explicitDecision(state.manualOverrides[r.file]));
     state.reviewedFiles.add(r.file);
     updateStats();
     refreshReviewUI();
@@ -2037,6 +1865,7 @@ function toggleKeep(action) {
     const existing = state.manualOverrides[r.file] || {};
     const grade = existing.grade || r.grade;
     state.manualOverrides[r.file] = { grade: grade, action: action };
+    recordPreference(r.file, 'decision', explicitDecision(state.manualOverrides[r.file]));
     state.reviewedFiles.add(r.file);
     updateStats();
     refreshReviewUI();
@@ -2045,44 +1874,35 @@ function toggleKeep(action) {
 }
 
 // ====== LLM Review ======
-async function triggerLLMReview() {
-    if (state.reviewIndex < 0) return;
-    const r = state.reviewResults[state.reviewIndex];
-    if (!r) return;
-
-    const btn = document.getElementById('btnLLMReview');
-    const resultDiv = document.getElementById('llmResult');
-    btn.disabled = true;
-    btn.textContent = '🤖 AI复审中...';
-    resultDiv.style.display = '';
-    resultDiv.innerHTML = '<div class="llm-loading">正在请求云端AI复审...</div>';
-
+document.getElementById('btnLLMReview').addEventListener('click', async () => {
+    const row = state.previewResults[state.previewIndex];
+    if (!row || !state.llmConfigured) return;
+    if (!window.confirm('将把当前照片的 JPEG 预览和评分摘要发送到已配置的云端服务。继续复核？')) return;
+    const button = document.getElementById('btnLLMReview');
+    const output = document.getElementById('llmResult');
+    button.disabled = true;
+    output.hidden = false;
+    output.textContent = '正在请求云端复核…';
     try {
-        const resp = await fetch('/api/llm_review', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({filepath: r.file, result: r}),
+        const response = await fetch('/api/llm_review', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({filepath: row.file, result: row}),
         });
-        const data = await resp.json();
-        if (data.error) {
-            resultDiv.innerHTML = `<div class="llm-error">❌ ${escapeHtml(data.error)}</div>`;
-        } else if (data.llm_review) {
-            const rev = data.llm_review;
-            const gc = {A: 'var(--grade-a)', B: 'var(--grade-b)', C: 'var(--grade-c)', D: 'var(--grade-d)'}[rev.grade] || 'var(--text-secondary)';
-            resultDiv.innerHTML = `
-                <div class="llm-review-card">
-                    <div class="llm-review-grade" style="color:${escapeAttr(String(gc))}">${escapeHtml(String(rev.grade))} 级</div>
-                    <div class="llm-review-reason">${escapeHtml(rev.reasoning || rev.raw || '')}</div>
-                    ${rev.suggestion ? `<div class="llm-review-suggestion">💡 ${escapeHtml(rev.suggestion)}</div>` : ''}
-                    ${rev.agreement ? `<div class="llm-review-agreement">${rev.agreement === 'agree' ? '✅ 同意AI' : '⚠️ 与AI不同'}</div>` : ''}
-                </div>`;
+        const data = await response.json();
+        if (state.previewResults[state.previewIndex]?.file !== row.file) return;
+        const review = data.llm_review;
+        output.textContent = review
+            ? [review.grade && `${review.grade} 级`, review.reasoning || review.raw, review.suggestion]
+                .filter(Boolean).join(' · ')
+            : data.error || '没有收到复核结果。';
+    } catch {
+        if (state.previewResults[state.previewIndex]?.file === row.file) {
+            output.textContent = '云端服务连接失败，请重试。';
         }
-    } catch (e) {
-        resultDiv.innerHTML = `<div class="llm-error">❌ 请求失败: ${escapeHtml(e.message)}</div>`;
+    } finally {
+        button.disabled = false;
     }
-    btn.disabled = false;
-    btn.textContent = '🤖 AI 复审';
-}
+});
 
 // ====== Keyboard Shortcuts ======
 document.addEventListener('keydown', (e) => {
@@ -2091,8 +1911,14 @@ document.addEventListener('keydown', (e) => {
 
     const hasSelection = state.selectedIndex >= 0 && state.reviewResults.length > 0;
     const inPreview = state.previewOpen;
+    if (inPreview && blindFocus && !['Escape', 'Tab', 'Enter', ' ', 'u', 'U'].includes(e.key)
+        && !((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z')) {
+        if (!e.target.matches('select')) e.preventDefault();
+        return;
+    }
     if (inPreview && e.key === 'Tab') {
-        const buttons = [...document.querySelectorAll('#previewOverlay button')].filter(button => button.offsetWidth);
+        const buttons = [...document.querySelectorAll('#previewOverlay button, #previewOverlay select, #previewOverlay summary')]
+            .filter(control => control.offsetWidth);
         const boundary = e.shiftKey ? buttons[0] : buttons.at(-1);
         if (document.activeElement === boundary) {
             e.preventDefault();
@@ -2100,20 +1926,19 @@ document.addEventListener('keydown', (e) => {
         }
         return;
     }
-    if (inPreview && e.key === 'Enter' && e.target instanceof HTMLButtonElement) return;
-    if (!inPreview && e.target instanceof HTMLButtonElement && !e.target.closest('.rgrid-item')
-        && (e.key === 'Enter' || e.key === ' ')) return;
-    const isGrid = !inPreview;
-
     // Ctrl+Z — undo (works in both modes)
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault();
         previewUndo();
         return;
     }
+    if (inPreview && e.target instanceof HTMLSelectElement && e.key !== 'Escape') return;
+    if (inPreview && e.key === 'Enter' && e.target.matches('button, summary')) return;
+    if (!inPreview && e.target instanceof HTMLButtonElement && !e.target.closest('.rgrid-item')
+        && (e.key === 'Enter' || e.key === ' ')) return;
 
     // Grid mode shortcuts
-    if (isGrid) {
+    if (!inPreview) {
         switch (e.key) {
             case 'ArrowLeft':
                 if (hasSelection) {
@@ -2179,7 +2004,8 @@ document.addEventListener('keydown', (e) => {
         switch (e.key) {
             case 'Escape':
                 e.preventDefault();
-                closePreviewOverlay();
+                if (blindFocus) focusBlindToggle.click();
+                else closePreviewOverlay();
                 break;
             case 'ArrowLeft':
                 e.preventDefault();
@@ -2188,6 +2014,14 @@ document.addEventListener('keydown', (e) => {
             case 'ArrowRight':
                 e.preventDefault();
                 previewNavigate(1);
+                break;
+            case '[':
+                e.preventDefault();
+                previewNavigateGroup(-1);
+                break;
+            case ']':
+                e.preventDefault();
+                previewNavigateGroup(1);
                 break;
             case 'p': case 'P':
                 e.preventDefault();
@@ -2269,47 +2103,116 @@ function autoSelectBurstBest() {
     }
 }
 
-async function executeAction(mode) {
-    if (!state.results.length) return;
+async function executeAction(mode, trigger) {
+    const dialog = document.getElementById('exportDialog');
+    if (!state.results.length || dialog.open) return;
 
-    const isOrganize = mode.startsWith('organize_');
-    const isMove = mode.includes('move');
-    const actionText = isMove ? '移动' : '拷贝';
-
-    let confirmMsg;
-    if (mode === 'xmp') {
-        confirmMsg = '导出 RAW 的 XMP 评分？A=5星、B=4星，拒绝=-1。已有 XMP 会跳过，原片不修改。';
-    } else if (isOrganize) {
-        confirmMsg = `确认按等级${actionText}？\n\n照片将被${actionText}到:\n  A/ B/ C/ D/ 四个子文件夹`;
-    } else {
-        confirmMsg = `确认${actionText}分类？\n\n保留的照片放入「精选」，废弃的照片放入「废片」。`;
-    }
-    if (!confirm(confirmMsg)) return;
-
-    const exportResults = state.results.map(r => {
-        const override = state.manualOverrides[r.file];
-        if (!override) return r;
-        return { ...r, grade: override.grade, action: override.action };
-    });
-
-    try {
-        const resp = await fetch('/api/execute', {
+    const labels = {
+        xmp: '导出 RAW 评分', copy: '复制照片', move: '移动照片',
+        organize_copy: '按等级复制', organize_move: '按等级移动',
+    };
+    const action = labels[mode];
+    const isMove = mode.endsWith('move');
+    const title = document.getElementById('exportDialogTitle');
+    const status = document.getElementById('exportDialogStatus');
+    const counts = document.getElementById('exportDialogCounts');
+    const details = document.getElementById('exportDialogIssues');
+    const list = document.getElementById('exportDialogIssueList');
+    const close = document.getElementById('exportDialogClose');
+    const confirm = document.getElementById('exportDialogConfirm');
+    const results = state.results.map(row => ({
+        file: row.file, grade: getEffectiveGrade(row), action: getEffectiveAction(row),
+    }));
+    let writing = false;
+    const controller = new AbortController();
+    const requestExport = async (preview, selection = results) => {
+        const response = await fetch('/api/execute', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({mode: mode, results: exportResults}),
+            body: JSON.stringify({mode, results: selection, preview}),
+            signal: controller.signal,
         });
-        const data = await resp.json();
-        if (data.error) throw new Error(data.error);
-        if (mode === 'xmp') {
-            showToast(`XMP 写入 ${data.written} 张，跳过 ${data.skipped.length} 张，失败 ${data.errors.length} 张`);
-        } else if (isOrganize) {
-            const c = data.counts || {};
-            showToast(`${actionText}完成！A:${c.A||0} B:${c.B||0} C:${c.C||0} D:${c.D||0}`);
-        } else {
-            showToast(`${actionText}完成！保留 ${data.kept} 张，废弃 ${data.discarded} 张`);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || '服务未能处理导出');
+        return data;
+    };
+    const renderReport = (data, preview, plan = null) => {
+        const count = preview ? data.planned : (data.written ?? data.total);
+        const skipped = [...(plan?.skipped || []), ...data.skipped];
+        const errors = [...(plan?.errors || []), ...data.errors];
+        status.textContent = (preview ? '预计处理 ' : '已完成 ') + count
+            + ' 张，跳过 ' + skipped.length + ' 张，失败 ' + errors.length + ' 项。';
+        counts.textContent = Object.entries(data.counts).filter(([, n]) => n > 0)
+            .map(([group, n]) => group + ' ' + n + ' 张').join(' · ');
+        const issues = [...skipped, ...errors];
+        details.hidden = !issues.length;
+        const entries = document.createDocumentFragment();
+        for (const item of issues) {
+            const row = document.createElement('li');
+            row.textContent = item.file + ' · ' + (item.reason || item.error);
+            entries.append(row);
         }
-    } catch (e) {
-        showToast('操作失败: ' + e.message);
+        list.replaceChildren(entries);
+    };
+
+    title.textContent = action + ' · 写入前检查';
+    status.textContent = '正在检查源文件和目标位置…';
+    counts.textContent = '';
+    close.textContent = '取消';
+    close.disabled = false;
+    close.onclick = () => dialog.close();
+    details.open = false;
+    details.hidden = true;
+    list.replaceChildren();
+    confirm.hidden = true;
+    confirm.disabled = false;
+    confirm.classList.toggle('btn-warning', isMove);
+    confirm.classList.toggle('btn-primary', !isMove);
+    dialog.oncancel = event => {
+        if (writing) event.preventDefault();
+    };
+    dialog.addEventListener('close', () => {
+        controller.abort();
+        if (!dialog.open) trigger?.focus();
+    }, {once: true});
+    dialog.showModal();
+
+    try {
+        const plan = await requestExport(true);
+        if (!dialog.open || controller.signal.aborted) return;
+        renderReport(plan, true);
+        if (!plan.planned) {
+            close.textContent = '关闭';
+            return;
+        }
+        confirm.textContent = '确认' + action;
+        confirm.hidden = false;
+        const approved = new Set(plan.files);
+        confirm.onclick = async () => {
+            if (writing) return;
+            writing = true;
+            confirm.disabled = true;
+            close.disabled = true;
+            status.textContent = '正在处理照片…';
+            try {
+                const report = await requestExport(false, results.filter(row => approved.has(row.file)));
+                title.textContent = action + ' · 处理结果';
+                renderReport(report, false, plan);
+            } catch (error) {
+                title.textContent = action + ' · 无法获取结果';
+                status.textContent = '请检查目标位置后重新预检。' + error.message;
+            } finally {
+                writing = false;
+                close.disabled = false;
+                close.textContent = '关闭';
+                close.focus();
+                confirm.hidden = true;
+            }
+        };
+    } catch (error) {
+        if (!dialog.open || controller.signal.aborted) return;
+        status.textContent = '预检失败。' + error.message;
+        close.textContent = '关闭';
     }
 }
 
@@ -2475,7 +2378,216 @@ function showToast(msg) {
     toastTimer = setTimeout(() => toast.remove(), 2500);
 }
 
+// ====== Local selection preferences ======
+let preferenceWrites = Promise.resolve();
+let activeFocusPair = null;
+let blindFocus = null;
+const focusBlindToggle = document.getElementById('focusBlindToggle');
+
+function setBlindFocus(active) {
+    blindFocus = active;
+    const overlay = document.getElementById('previewOverlay');
+    overlay.classList.toggle('blind-focus', Boolean(active));
+    overlay.setAttribute('aria-labelledby', active ? 'focusBlindToggle' : 'previewFilename');
+    focusBlindToggle.textContent = active ? '退出盲选' : '盲选';
+}
+
+focusBlindToggle.addEventListener('click', () => {
+    if (blindFocus) {
+        setBlindFocus(false);
+    } else {
+        if (!activeFocusPair) return;
+        const members = [activeFocusPair.left, activeFocusPair.right].sort();
+        const draw = crypto.getRandomValues(new Uint8Array(1))[0] & 1;
+        setBlindFocus({key: JSON.stringify(members), shownA: members[draw]});
+    }
+    loadFocusReview();
+});
+let pairFeedbackPending = false;
+const skippedPairs = new Set();
+const focusPreference = document.getElementById('focusPreference');
+
+function renderFocusPreference() {
+    const key = activeFocusPair && JSON.stringify([activeFocusPair.left, activeFocusPair.right].sort());
+    focusPreference.hidden = !key || (!blindFocus && skippedPairs.has(key)) || !state.preferenceSettings?.enabled;
+    focusBlindToggle.disabled = !activeFocusPair && !blindFocus;
+    focusPreference.querySelector('[data-pair-choice="left"]').textContent = blindFocus ? '图 A 更好' : '当前更好';
+    focusPreference.querySelector('[data-pair-choice="right"]').textContent = blindFocus ? '图 B 更好' : '对比图更好';
+    focusPreference.querySelectorAll('button').forEach(button => {
+        button.setAttribute('aria-disabled', String(pairFeedbackPending));
+    });
+    if (!pairFeedbackPending) document.getElementById('focusPreferenceStatus').textContent = '';
+}
+
+function queuePairFeedback(pair, undo = null) {
+    if (pairFeedbackPending) return;
+    pairFeedbackPending = true;
+    renderFocusPreference();
+    const output = document.getElementById('focusPreferenceStatus');
+    output.textContent = '正在保存比较…';
+    const historyIndex = state.undoHistory.length;
+    const undoEntry = undo && state.undoHistory.at(-1);
+    preferenceWrites = preferenceWrites.then(async () => {
+        const result = await preferenceRequest('/pair', undo ? {...pair, undo} : pair);
+        state.preferenceSettings = result.status;
+        updatePreferenceControls();
+        if (!result.recorded) {
+            if (undo) state.undoHistory = state.undoHistory.filter(entry => entry !== undoEntry);
+            throw new Error(undo ? '比较已变更或学习已暂停' : '偏好学习已暂停');
+        }
+        if (!undo && pair.value === 'skip') {
+            setBlindFocus(false);
+            loadFocusReview();
+            showToast('已跳过本次盲选');
+            return;
+        }
+        if (undo) state.undoHistory = state.undoHistory.filter(entry => entry !== undoEntry);
+        else state.undoHistory.splice(historyIndex, 0, {pair, undo: result.undo});
+        await refreshPreferenceRecommendations();
+        showToast(undo ? '已撤销双图偏好' : '已记录双图偏好');
+    }).catch(error => showToast(error.message || '无法保存双图比较')).finally(() => {
+        pairFeedbackPending = false;
+        renderFocusPreference();
+    });
+}
+
+focusPreference.addEventListener('click', event => {
+    const choice = event.target.closest('[data-pair-choice]')?.dataset.pairChoice;
+    if (!choice || !activeFocusPair || pairFeedbackPending) return;
+    if (choice === 'skip') {
+        if (blindFocus) {
+            queuePairFeedback({...activeFocusPair, value: choice});
+            return;
+        }
+        skippedPairs.add(JSON.stringify([activeFocusPair.left, activeFocusPair.right].sort()));
+        renderFocusPreference();
+        return;
+    }
+    queuePairFeedback({...activeFocusPair, value: choice});
+});
+const learnPreferences = document.getElementById('learnPreferences');
+const resetPreferences = document.getElementById('resetPreferences');
+
+function explicitDecision(override) {
+    if (!override || override.reason === '同组相似') return null;
+    if (override.reason && override.action === 'discard') return 'technical_discard';
+    return override.action;
+}
+
+function preferenceCandidate(members) {
+    if (members.some(row => state.groupFavorites.has(row.file))) return null;
+    const baseline = members.find(row => row.burst_group_best);
+    const file = baseline && state.preferenceRecommendations[baseline.file];
+    const decision = typeof file === 'string' && explicitDecision(state.manualOverrides[file]);
+    return typeof file === 'string' && decision !== 'discard' && decision !== 'technical_discard'
+        ? file : null;
+}
+
+function updatePreferenceControls() {
+    const status = state.preferenceSettings;
+    if (!status) return;
+    learnPreferences.checked = status.enabled;
+    learnPreferences.disabled = false;
+    resetPreferences.disabled = !(status.decisions || status.favorites || status.pairs || status.blind_feedback);
+    const count = status.groups[state.profile] || 0;
+    const message = status.enabled
+        ? `当前拍摄类型已学习 ${count} 个连拍组${count < status.minimum_groups ? `，还需 ${status.minimum_groups - count} 个有效组` : ''}。仅参考同题材最近 200 个有效组。`
+        : '已暂停记录和推荐，已有学习记录保留。';
+    document.getElementById('preferenceStatus').textContent = message;
+}
+
+async function preferenceRequest(path = '', payload = null) {
+    const response = await fetch('/api/preferences' + path, payload === null ? undefined : {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+        keepalive: path === '/choice',
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    return result;
+}
+
+async function refreshPreferenceRecommendations() {
+    try {
+        const result = await preferenceRequest('/recommendations');
+        state.preferenceRecommendations = result.recommendations || {};
+        state.preferenceDiagnostics = result.diagnostics || {};
+    } catch {
+        state.preferenceRecommendations = {};
+        state.preferenceDiagnostics = {};
+    }
+}
+
+function recordPreference(file, kind, value) {
+    preferenceWrites = preferenceWrites.then(async () => {
+        state.preferenceSettings = await preferenceRequest('/choice', {file, kind, value});
+        updatePreferenceControls();
+        if (Object.values(state.preferenceSettings.groups).some(count => count >= state.preferenceSettings.minimum_groups)
+            || Object.keys(state.preferenceRecommendations).length) {
+            await refreshPreferenceRecommendations();
+            const row = state.previewOpen && state.previewResults[state.previewIndex];
+            if (row) updateBurstPanel(row);
+        }
+    }).catch(() => showToast('本次选择未写入偏好记录'));
+}
+
+async function changePreferences(payload) {
+    learnPreferences.disabled = true;
+    resetPreferences.disabled = true;
+    try {
+        await preferenceWrites;
+        state.preferenceSettings = await preferenceRequest('', payload);
+        await refreshPreferenceRecommendations();
+        renderFocusPreference();
+        if (payload.reset) showToast('已清空学习记录');
+    } catch {
+        showToast('无法更新本地偏好设置');
+    } finally {
+        updatePreferenceControls();
+    }
+}
+learnPreferences.addEventListener('change', () => changePreferences({enabled: learnPreferences.checked}));
+resetPreferences.addEventListener('click', () => {
+    if (window.confirm('清空本地学习记录？项目里的人工标记和组内首选会保留。')) {
+        changePreferences({reset: true});
+    }
+});
+preferenceRequest().then(status => {
+    state.preferenceSettings = status;
+    updatePreferenceControls();
+}).catch(() => {
+    document.getElementById('preferenceStatus').textContent = '暂时无法读取本地偏好。';
+});
+
 // ====== Init ======
+async function loadModelStatus() {
+    const summary = document.getElementById('modelStatusSummary');
+    const list = document.getElementById('modelStatusList');
+    const names = {face: '人脸关键点', yunet: '人像小脸', aesthetic: '美学评分',
+        animal: '动物检测', eye: '眼睛开合', bird_detector: '鸟类检测',
+        bird_pose: '鸟眼定位', animal_pose: '动物眼位'};
+    try {
+        const response = await fetch('/api/models');
+        if (!response.ok) throw new Error('Model status unavailable');
+        const models = await response.json();
+        const missing = Object.values(models).filter(model => !model.available).length;
+        summary.textContent = missing ? `模型（${missing} 项不可用）` : '模型可用';
+        list.replaceChildren(...Object.entries(names).map(([key, label]) => {
+            const model = models[key];
+            const li = document.createElement('li');
+            li.textContent = `${label} · ${model?.loaded ? '已加载' : model?.available ? '已安装' : '不可用'}`;
+            if (model?.path) li.title = model.path;
+            return li;
+        }));
+    } catch {
+        list.firstElementChild.textContent = '暂时无法读取模型状态';
+    }
+}
+document.getElementById('modelStatus').addEventListener('toggle', event => {
+    if (event.currentTarget.open) loadModelStatus();
+});
+loadModelStatus();
 (async function checkLLM() {
     try {
         const resp = await fetch('/api/check_llm');

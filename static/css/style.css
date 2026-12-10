@@ -321,6 +321,22 @@ button, select, summary { cursor: pointer; }
 .export-action-title { font-size: 15px; font-weight: 650; }
 .export-action-hint { color: var(--text-muted); font-size: 13px; margin-top: 4px; }
 .export-action-btns { display: flex; justify-content: flex-end; gap: 8px; flex: none; }
+.export-dialog {
+  width: min(520px, calc(100% - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+}
+.export-dialog::backdrop { background: #12161bc9; }
+.export-dialog h2 { font-size: 19px; margin-bottom: 10px; }
+.export-dialog details { margin-top: 13px; overflow-wrap: anywhere; }
+.export-dialog ul { max-height: min(265px, 35dvh); overflow: auto; padding-inline-start: 20px; }
+.export-dialog li + li { margin-top: 6px; }
+.export-dialog .export-action-btns { margin-top: 20px; flex-wrap: wrap; }
+.burst-favorite[aria-pressed="true"] { background: var(--accent-wash); color: var(--accent2); }
 
 /* ====== Drag Overlay ====== */
 .drag-overlay {
@@ -440,6 +456,19 @@ button, select, summary { cursor: pointer; }
 .preview-image-container img { max-width: 100%; max-height: 100%; object-fit: contain; transform-origin: 0 0; user-select: none; }
 .preview-image-container img:active { cursor: grabbing; }
 .preview-face-canvas { position: absolute; inset: 0; pointer-events: none; transform-origin: 0 0; }
+.focus-review-panel { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; padding: 12px; gap: 12px; }
+.focus-review-controls { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+.focus-review-controls label { display: flex; gap: 8px; align-items: center; color: var(--text-secondary); font-size: 12px; }
+.focus-review-controls small { color: var(--text-secondary); }
+.focus-review-controls select { max-width: 16ch; padding: 4px; color: var(--text-primary); background: var(--bg-secondary); border: 1px solid var(--border); }
+.focus-review-panes { flex: 1; min-height: 0; display: flex; gap: 12px; }
+.focus-review-panes figure { flex: 1; min-width: 0; min-height: 0; margin: 0; display: flex; flex-direction: column; }
+.focus-review-panes figcaption { min-height: 2em; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.focus-review-evidence { display: block; margin: 2px 0 6px; font-size: inherit; color: var(--text-primary); }
+.focus-review-crop { flex: 1; overflow: auto; display: grid; place-items: center; background: var(--bg-secondary); color: var(--text-secondary); text-align: center; }
+.focus-review-crop img { display: block; max-width: none; grid-area: 1 / 1; margin: auto; }
+.preview-body:has(.focus-review-panel:not([hidden])) .preview-burst-panel { display: none !important; }
+@media (max-width: 640px) { .focus-review-panes { flex-direction: column; } }
 .preview-loading { position: absolute; z-index: 1; color: var(--text-secondary); }
 
 .preview-burst-panel { display: flex; flex-direction: column; width: 212px; flex: none; overflow: auto; background: var(--bg-secondary); border-left: 1px solid var(--border); }
@@ -542,3 +571,46 @@ kbd { color: inherit; opacity: .8; font: inherit; font-size: 10px; border: 1px s
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+.model-status { position: relative; }
+.model-status > summary, .rating-details > summary { list-style: none; cursor: pointer; white-space: nowrap; }
+.model-status > summary::-webkit-details-marker, .rating-details > summary::-webkit-details-marker { display: none; }
+.model-status > ul, #previewRatingContent {
+  margin: 6px 0 0; padding: 10px 14px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--bg-secondary); color: var(--text-primary);
+  font-size: 13px; line-height: 1.65;
+}
+.model-status > ul { position: absolute; z-index: 30; right: 0; min-width: 148px; list-style: none; }
+.preview-body { position: relative; }
+.rating-details { position: absolute; z-index: 3; top: 10px; left: 12px; }
+#previewRatingContent { max-width: calc(100vw - 25px); max-height: min(52vh, 360px); overflow: auto; }
+.review-timings { margin: 5px 20px; font-size: 12px; color: var(--text-secondary); }
+.preview-body:has(.focus-review-panel:not([hidden])) .rating-details { top: auto; bottom: 10px; }
+.preview-body:has(.focus-review-panel:not([hidden])) #previewRatingContent {
+  position: absolute; bottom: calc(100% + 6px); width: max-content;
+}
+.preview-cloud-review { max-width: min(310px, calc(100vw - 35px)); margin-top: 7px; }
+.preview-cloud-review p { padding: 8px 10px; margin: 5px 0; background: var(--bg-secondary); overflow-wrap: anywhere; }
+
+.preference-settings { grid-column: 1 / -1; padding-top: 10px; border-top: 1px solid var(--border); }
+.preference-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
+.preference-settings p { margin: 4px 0 0; color: var(--text-secondary); font-size: 12px; }
+
+.focus-preference { flex: none; border-top: 1px solid var(--border); padding-top: 8px; }
+.focus-preference-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.focus-preference p { font-size: 12px; margin: 4px 0 0; color: var(--text-secondary); }
+.focus-preference p:empty { display: none; }
+.focus-preference button[aria-disabled="true"] { opacity: .65; cursor: wait; }
+.preview-body:has(.focus-preference:not([hidden])) .rating-details { bottom: 64px; }
+
+.blind-focus .preview-topbar > :not(#previewBtnClose),
+.blind-focus .preview-bottombar,
+.blind-focus #previewRating,
+.blind-focus #focusReviewPeerLabel,
+.blind-focus #focusReviewFaceLabel,
+.blind-focus #focusReviewPeerFaceLabel,
+.blind-focus #focusReviewMatchStatus,
+.blind-focus #focusReviewSaveFace,
+.blind-focus #focusReviewResetFace,
+.blind-focus .focus-review-evidence { display: none !important; }
+.blind-focus .preview-topbar { justify-content: flex-end; }

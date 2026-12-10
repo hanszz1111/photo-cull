@@ -17,7 +17,7 @@ def main():
         print(f"已校验 {destination}")
         return
     with urlopen(MODEL_URL, timeout=25) as response:
-        data = response.read(1024 * 1024)
+        data = response.read()
     if sha256(data).hexdigest() != MODEL_SHA256:
         raise SystemExit("YuNet 模型 SHA-256 校验失败")
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
