@@ -7,7 +7,7 @@ import platform
 import random
 import statistics
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import combinations
 from pathlib import Path
 from shutil import copyfile
@@ -258,6 +258,53 @@ def read_pairs(path, template, groups, unavailable=()):
     return choices
 
 
+def annotation_agreement(study_dir, output, first_groups, second_groups, first_pairs, second_pairs):
+    if output.exists():
+        raise FileExistsError(output)
+    source = study_dir / "study.json"
+    study = read_json(source)
+    groups = {row["id"]: row for row in study["groups"]}
+    unavailable = set(study.get("preview_failures", ()))
+    sets = [read_group_labels(path, groups, unavailable) for path in (first_groups, second_groups)]
+    comparisons = [{(group, left, right): choice for group, samples in read_pairs(
+        path, study_dir / "pair-template.csv", groups, unavailable).items()
+        for left, right, choice in samples} for path in (first_pairs, second_pairs)]
+    left, right = comparisons
+    assigned = sum(1 for _ in read_csv(study_dir / "pair-template.csv", PAIR_FIELDS))
+    labels = ("left", "right", "tie")
+    matrix = {a: {b: 0 for b in labels} for a in labels}
+    for key in left.keys() & right.keys():
+        if left[key] in labels and right[key] in labels:
+            matrix[left[key]][right[key]] += 1
+    count = sum(sum(row.values()) for row in matrix.values())
+    observed = sum(matrix[label][label] for label in labels) / count if count else None
+    expected = (sum(sum(matrix[a].values()) * sum(matrix[b][a] for b in labels)
+                    for a in labels) / count**2 if count else None)
+    kappa = (observed - expected) / (1 - expected) if expected is not None and expected < 1 else None
+    shared_groups = sorted(sets[0].keys() & sets[1].keys())
+    jaccard = []
+    conflicts = []
+    for group in shared_groups:
+        (a, ka), (b, kb) = (annotator[group] for annotator in sets)
+        jaccard.append(len(a & b) / len(a | b))
+        if ka != kb:
+            conflicts.append({"group": group, "first": sorted(ka), "second": sorted(kb)})
+    skips = [sum(choice == "skip" for choice in responses.values()) for responses in comparisons]
+    report = {"study_sha256": benchmark.file_digest(source),
+              "label_sha256": [benchmark.file_digest(path)
+                               for path in (first_groups, second_groups, first_pairs, second_pairs)],
+              "assigned_pairs": assigned, "paired_answers": count,
+              "first_skips": skips[0], "second_skips": skips[1],
+              "first_skip_rate": skips[0] / assigned if assigned else None,
+              "second_skip_rate": skips[1] / assigned if assigned else None,
+              "first_missing": assigned - len(left), "second_missing": assigned - len(right),
+              "matrix": matrix, "raw_agreement": observed, "cohen_kappa": kappa,
+              "shared_groups": len(shared_groups),
+              "mean_accepted_jaccard": statistics.mean(jaccard) if jaccard else None,
+              "critical_conflicts": conflicts}
+    write_json(output, report)
+
+
 def sigmoid(value):
     if value >= 0:
         return 1 / (1 + math.exp(-value))
@@ -440,6 +487,7 @@ def score(study_dir, output, group_labels=None, pair_labels=None):
         records.append({"group": group_id, "session": group["session"], "profile": profile,
                         "kind": group["kind"], "group_source": group["group_source"],
                         "ranking": ranking, "candidates": candidates, "exact_burst": group["exact_burst"],
+                        "group_size": len(group["rows"]),
                         "has_comparable_candidate": any(item["eligible"] and photo != ranking["baseline"]["choice"]
                                                         for photo, item in candidates.items())})
     breakdown = {}
@@ -470,26 +518,35 @@ def trial(study_dir, scores_path, output, candidate, seed):
     if output.exists():
         raise FileExistsError(output)
     buckets = defaultdict(list)
+    unavailable = Counter()
     for entry in scored["records"]:
-        if entry["ranking"][candidate]["reason"] == "recommended":
-            buckets[(entry["session"], entry["profile"])].append(entry)
+        baseline = entry["ranking"]["baseline"]
+        if baseline["choice"] is None:
+            unavailable[baseline["reason"]] += 1
+            continue
+        changed = entry["ranking"][candidate]["reason"] == "recommended"
+        buckets[(entry["session"], entry["profile"], changed)].append(entry)
     rng = random.Random(seed)
     plan = []
-    for entries in buckets.values():
+    for (_, _, changed), entries in buckets.items():
         rng.shuffle(entries)
+        entries.sort(key=lambda row: row.get("group_size", 0))
         modes = ["baseline", candidate]
         rng.shuffle(modes)
         for left, right in zip(entries[::2], entries[1::2]):
             block = f"b{len(plan) // 2 + 1:04d}"
             for entry, mode in zip((left, right), modes):
                 plan.append({"block": block, "group": entry["group"], "session": entry["session"],
-                             "profile": entry["profile"], "mode": mode,
+                             "profile": entry["profile"], "mode": mode, "recommendation_group": changed,
                              "first": entry["ranking"][mode]["choice"]})
             modes.reverse()
     output.mkdir(parents=True)
     write_json(output / "allocation.json", {"study_sha256": scored["study_sha256"],
                "scores_sha256": benchmark.file_digest(scores_path), "candidate": candidate, "seed": seed,
-               "eligible": sum(map(len, buckets.values())), "plan": plan})
+               "eligible": sum(map(len, buckets.values())), "unavailable": sum(unavailable.values()),
+               "unavailable_reasons": dict(unavailable),
+               "recommendation_groups": sum(len(entries) for (_, _, changed), entries in buckets.items() if changed),
+               "plan": plan})
     write_csv(output / "review-order.csv", ("block", "group", "first"),
               [{key: row[key] for key in ("block", "group", "first")} for row in plan])
     write_csv(output / "timing.csv", TIMING_FIELDS,
@@ -503,12 +560,14 @@ def timing(allocation_path, measurements_path, output):
     candidate = allocation["candidate"]
     plan = {(row["block"], row["group"]): row for row in allocation["plan"]}
     measurements, seen = defaultdict(dict), set()
+    participation = Counter()
     for row in read_csv(measurements_path, TIMING_FIELDS):
         key = row["block"], row["group"]
         if key not in plan or key in seen:
             raise ValueError("计时记录含未知或重复试验组")
         seen.add(key)
         if row["confirmed"] in ("", "skip"):
+            participation["skipped" if row["confirmed"] == "skip" else "blank"] += 1
             continue
         if row["confirmed"] != "yes":
             raise ValueError("confirmed 必须填 yes、skip 或留空")
@@ -517,26 +576,40 @@ def timing(allocation_path, measurements_path, output):
             raise ValueError("复核秒数和操作次数无效")
         entry = plan[key]
         measurements[key[0]][entry["mode"]] = (seconds, switches, zooms, entry["session"])
-    blocks = [block for block in measurements.values() if set(block) == {"baseline", candidate}]
-    deltas = [(row["baseline"][3], (row[candidate][0] / row["baseline"][0]) - 1) for row in blocks]
-    medians = {mode: dict(zip(("seconds", "switches", "zooms"),
-                                (statistics.median(row[mode][index] for row in blocks) for index in range(3))))
-               for mode in ("baseline", candidate)} if blocks else {}
-    improvement = (1 - medians[candidate]["seconds"] / medians["baseline"]["seconds"]) if blocks else None
-    def median_reduction(times):
-        return 1 - statistics.median(test for _, test in times) / statistics.median(base for base, _ in times)
+    blocks = {key: block for key, block in measurements.items() if set(block) == {"baseline", candidate}}
+    recommendation_blocks = {row["block"] for row in plan.values() if row.get("recommendation_group", True)}
 
-    times = [(row["baseline"][3], (row["baseline"][0], row[candidate][0])) for row in blocks]
-    operations = [(row["baseline"][3], sum(row[candidate][1:3]) - sum(row["baseline"][1:3])) for row in blocks]
+    def summarize_blocks(blocks):
+        blocks = list(blocks)
+        medians = {mode: dict(zip(("seconds", "switches", "zooms"),
+                                    (statistics.median(row[mode][index] for row in blocks) for index in range(3))))
+                   for mode in ("baseline", candidate)} if blocks else {}
+
+        def median_reduction(times):
+            return 1 - statistics.median(test for _, test in times) / statistics.median(base for base, _ in times)
+
+        times = [(row["baseline"][3], (row["baseline"][0], row[candidate][0])) for row in blocks]
+        operations = [(row["baseline"][3], sum(row[candidate][1:3]) - sum(row["baseline"][1:3])) for row in blocks]
+        return {"complete_blocks": len(blocks), "medians": medians,
+                "median_time_reduction": median_reduction([value for _, value in times]) if blocks else None,
+                "mean_operation_delta": statistics.mean(value for _, value in operations) if blocks else None,
+                "operation_delta_interval": interval_by_session(operations),
+                "median_time_reduction_interval": interval_by_session(times, median_reduction)}
+
     result = {"study_sha256": allocation["study_sha256"], "scores_sha256": allocation["scores_sha256"],
               "allocation_sha256": benchmark.file_digest(allocation_path),
               "timing_sha256": benchmark.file_digest(measurements_path), "candidate": candidate,
-              "eligible": allocation["eligible"], "assigned_groups": len(plan), "complete_blocks": len(blocks),
-              "medians": medians, "median_time_reduction": improvement,
-              "mean_operation_delta": statistics.mean(value for _, value in operations) if blocks else None,
-              "operation_delta_interval": interval_by_session(operations),
-              "median_time_reduction_interval": interval_by_session(times, median_reduction),
-              "mean_block_relative_delta_interval": interval_by_session(deltas)}
+              "eligible": allocation["eligible"], "assigned_groups": len(plan),
+              "unavailable_groups": allocation.get("unavailable", 0),
+              "unavailable_reasons": allocation.get("unavailable_reasons", {}),
+              "unassigned_groups": allocation["eligible"] - len(plan),
+              "skipped_groups": participation["skipped"],
+              "unrecorded_groups": len(plan) - len(seen) + participation["blank"],
+              **summarize_blocks(blocks.values()),
+              "recommendation_stratum": {
+                  "eligible": allocation.get("recommendation_groups", 2 * len(recommendation_blocks)),
+                  "assigned_groups": 2 * len(recommendation_blocks),
+                  **summarize_blocks(row for block, row in blocks.items() if block in recommendation_blocks)}}
     write_json(output, result)
 
 
@@ -583,7 +656,17 @@ def report(scores, output, timing_path=None):
             raise ValueError("计时结果和离线评分文件不匹配")
         reduction = t["median_time_reduction"]
         bounds = t["median_time_reduction_interval"]
-        rows.extend(["## 复核计时", "", f"完整比较块 {t['complete_blocks']}，分配 {t['assigned_groups']} 组。"])
+        rows.extend(["## 复核计时", "", f"完整比较块 {t['complete_blocks']}，分配 {t['assigned_groups']} 组。"
+                     f"跳过 {t.get('skipped_groups', 0)}，未记录 {t.get('unrecorded_groups', 0)}，"
+                     f"没有配对分配 {t.get('unassigned_groups', 0)}，"
+                     f"缺少可用技术首选 {t.get('unavailable_groups', 0)}。"])
+        if stratum := t.get("recommendation_stratum"):
+            ops = stratum["mean_operation_delta"]
+            effect = f"{ops:+.2f} 次" if ops is not None else "N/A"
+            time_change = stratum["median_time_reduction"]
+            time_effect = f"{time_change:+.1%}" if time_change is not None else "N/A"
+            rows.append(f"会改变首看的推荐组有 {stratum['complete_blocks']} 个完整比较块，"
+                        f"每组平均操作差 {effect}，用时中位数降幅 {time_effect}。")
         if reduction is None:
             rows.extend(["", "计时样本不足。", ""])
         else:
@@ -626,6 +709,9 @@ def main():
     timing_cli.add_argument("allocation", type=Path)
     timing_cli.add_argument("measurements", type=Path)
     timing_cli.add_argument("output", type=Path)
+    agreement_cli = commands.add_parser("agreement")
+    for argument in ("study", "output", "first_groups", "second_groups", "first_pairs", "second_pairs"):
+        agreement_cli.add_argument(argument, type=Path)
     report_cli = commands.add_parser("report")
     report_cli.add_argument("scores", type=Path)
     report_cli.add_argument("output", type=Path)
@@ -640,6 +726,9 @@ def main():
             trial(args.study, args.scores, args.output, args.candidate, args.seed)
         elif args.command == "timing":
             timing(args.allocation, args.measurements, args.output)
+        elif args.command == "agreement":
+            annotation_agreement(args.study, args.output, args.first_groups, args.second_groups,
+                                 args.first_pairs, args.second_pairs)
         else:
             report(args.scores, args.output, args.timing)
     except (OSError, ValueError, KeyError, TypeError) as exc:

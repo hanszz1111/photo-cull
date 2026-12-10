@@ -80,10 +80,14 @@ def _groups(rows):
 
 
 @contextmanager
-def _database(directory):
+def _database(directory, *, preview=False):
     path = Path(directory) / "review_preferences.sqlite3"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as conn, conn:
+    if not preview:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(":memory:" if preview else path)) as conn, conn:
+        if preview and path.is_file():
+            with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as saved:
+                saved.backup(conn)
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS settings (enabled INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS choices (
@@ -209,7 +213,7 @@ def record_pair(directory, profile, left, right, members, value, *, version=FEAT
         return {"status": _status(conn, version), "recorded": True, "undo": feedback}
 
 
-def _refresh_group(conn, profile, row, members, version):
+def _refresh_group(conn, profile, row, members, version, *, updated_at=None):
     burst = group_key(members) if members else None
     # Match overlapping groups after regrouping, even if the photo is now a singleton.
     keys = {photo_key(peer) for peer in members} if members else {photo_key(row)}
@@ -222,14 +226,14 @@ def _refresh_group(conn, profile, row, members, version):
         and keys.intersection(json.loads(saved))
     ))
     if burst and row.get("burst_group_kind") == "burst":
-        _update_sample(conn, profile, burst, members, version)
+        _update_sample(conn, profile, burst, members, version, updated_at=updated_at)
         conn.execute("""DELETE FROM training_samples WHERE profile=? AND version=? AND burst IN
                      (SELECT burst FROM training_samples WHERE profile=? AND version=?
                       ORDER BY updated DESC, burst LIMIT -1 OFFSET ?)""",
                      (profile, version, profile, version, MAX_GROUPS))
 
 
-def _update_sample(conn, profile, burst, rows, version):
+def _update_sample(conn, profile, burst, rows, version, *, updated_at=None):
     keys = {photo_key(row): row for row in rows}
     key_args = tuple(keys)
     marks = ",".join("?" for _ in keys)
@@ -268,9 +272,12 @@ def _update_sample(conn, profile, burst, rows, version):
     else:
         conn.execute("""INSERT INTO training_samples VALUES (?,?,?,?,?,?)
                      ON CONFLICT(profile, burst) DO UPDATE SET version=excluded.version,
-                        members=excluded.members, signal=excluded.signal, updated=excluded.updated
+                        members=excluded.members, signal=excluded.signal,
+                        updated=CASE WHEN ? AND training_samples.version=excluded.version
+                            THEN MAX(training_samples.updated, excluded.updated) ELSE excluded.updated END
                      WHERE training_samples.version != excluded.version OR training_samples.signal != excluded.signal""",
-                     (profile, burst, version, json.dumps(sorted(keys)), json.dumps(signal), time()))
+                     (profile, burst, version, json.dumps(sorted(keys)), json.dumps(signal),
+                      time() if updated_at is None else updated_at, updated_at is not None))
 
 
 def summarize_signals(signals):

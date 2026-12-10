@@ -99,6 +99,49 @@ class PreferenceBenchmarkTests(unittest.TestCase):
         ranking, _ = study.predict(group, [], [], [0.] * 5, {"p01"})
         self.assertEqual(ranking["baseline"], {"choice": None, "reason": "baseline_preview_unavailable"})
 
+    def test_annotation_agreement_reports_skips_kappa_and_keyframe_conflict(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            groups = [{"id": f"g{i}", "split": "calibration", "rows": {"p01": {}, "p02": {}}}
+                      for i in range(4)]
+            study.write_json(root / "study.json", {"groups": groups})
+            pairs = [{"group": group["id"], "left": "p01", "right": "p02"} for group in groups]
+            study.write_csv(root / "pair-template.csv", study.PAIR_FIELDS, pairs)
+            for label, choices in (("a", ("left", "right", "tie", "skip")),
+                                   ("b", ("left", "right", "tie", "left"))):
+                study.write_csv(root / f"{label}.csv", study.PAIR_FIELDS,
+                                [{**pair, "choice": choice} for pair, choice in zip(pairs, choices)])
+                study.write_csv(root / f"{label}-groups.csv", study.GROUP_FIELDS,
+                                [{"group": "g0", "decision": "judged", "accepted": "p01 p02",
+                                  "critical": "p01" if label == "a" else "p02"}])
+            out = root / "agreement.json"
+            study.annotation_agreement(root, out, root / "a-groups.csv", root / "b-groups.csv",
+                                       root / "a.csv", root / "b.csv")
+            result = study.read_json(out)
+            self.assertEqual((result["paired_answers"], result["first_skips"], result["cohen_kappa"]), (3, 1, 1.0))
+            self.assertEqual(result["first_skip_rate"], 0.25)
+            self.assertEqual(result["mean_accepted_jaccard"], 1.0)
+            self.assertEqual(result["critical_conflicts"][0]["group"], "g0")
+
+    def test_timing_stratifies_fallback_and_preserves_missing_counts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            rows = [{"block": f"b{i // 2}", "group": f"g{i}", "session": "s", "profile": "bird",
+                     "mode": "baseline" if i % 2 == 0 else "mean", "recommendation_group": i < 2}
+                    for i in range(6)]
+            study.write_json(root / "allocation.json", {"candidate": "mean", "study_sha256": "x",
+                             "scores_sha256": "y", "eligible": 7, "plan": rows})
+            study.write_csv(root / "timing.csv", study.TIMING_FIELDS, [
+                {"block": row["block"], "group": row["group"], "confirmed": "skip" if i == 4 else "yes",
+                 "seconds": 10, "switches": 4 if i == 0 else 2, "zooms": 1}
+                for i, row in enumerate(rows[:5])])
+            study.timing(root / "allocation.json", root / "timing.csv", root / "report.json")
+            result = study.read_json(root / "report.json")
+            self.assertEqual((result["complete_blocks"], result["mean_operation_delta"]), (2, -1))
+            self.assertEqual(result["recommendation_stratum"]["mean_operation_delta"], -2)
+            self.assertEqual((result["skipped_groups"], result["unrecorded_groups"],
+                              result["unassigned_groups"]), (1, 1, 1))
+
     def test_manual_split_and_test_labels_are_not_training_pairs(self):
         rows = burst(1) + burst(2)
         sessions = [{"session": "t", "split": "test", "profile": "bird", "files": [row["file"] for row in rows]}]

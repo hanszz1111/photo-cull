@@ -1,6 +1,6 @@
 # Photo Cull 个性化复核设计与实施路线
 
-**版本** 2026-12-09 · 本地双图反馈和离线盲测工具。
+**版本** 2026-12-10 · 本地双图反馈、离线盲测与偏好迁移。
 
 ## 功能边界
 
@@ -37,7 +37,7 @@
 python benchmark.py prepare sessions.json technical-study
 python preference_benchmark.py prepare technical-study/manifest.json preference-study
 python preference_benchmark.py score preference-study preference-scores.json
-python preference_benchmark.py trial preference-study preference-scores.json timing-study
+python preference_benchmark.py trial preference-study preference-scores.json timing-study --candidate mean
 python preference_benchmark.py timing timing-study/allocation.json timing-study/timing.csv timing-result.json
 python preference_benchmark.py report preference-scores.json preference-report.md --timing timing-result.json
 ```
@@ -46,9 +46,30 @@ python preference_benchmark.py report preference-scores.json preference-report.m
 
 人工事先知道连拍范围时，可在 `prepare` 加 `--manual-groups groups.json`。该文件按「场次名 → 若干文件组」组织，文件路径使用固定清单里的原字符串。人工组与程序组不完全一致时，报告记录为归组召回缺口。只使用自动归组运行，适合先验证流程和可比性。
 
-`trial` 默认比较 Bradley–Terry 与技术首选。可加 `--candidate mean` 对照差向量。它从候选确实会更改首选的组里随机匹配不同且同场次的两组，交替分配首看策略。在可复核界面出现时开始手动计时，在确认选片时停止，把用时秒数、翻片次数、放大次数填到 `timing.csv`。只向参与者提供 `review-order.csv` 中的首看帧，策略留在评估方的 `allocation.json`。计时汇总只使用两边都完成的比较块，覆盖率仍从全部测试组计算。两种候选的实验应独立进行。
+两位标注者各拿一份相同的 `blind` 材料独立填写。试点选约 20 个校准组，共同完成的胜／平／负配对用于计算原始一致率和 Cohen’s κ，跳过和缺失单独计数。组内可接受首选使用 Jaccard，存在分歧的关键帧逐组列出。
+
+```bash
+python preference_benchmark.py agreement preference-study agreement.json \
+  rater-a/groups.csv rater-b/groups.csv rater-a/pairs.csv rater-b/pairs.csv
+```
+
+P1 使用 `trial ... --candidate mean` 比较生产均值差向量和技术首选。命令保留 `bradley_terry` 作为默认候选以兼容已有脚本。它按同场次、同题材和是否改变首看分层，优先匹配帧数相近的不同组，交替分配首看策略。无推荐组使用技术首选，有技术首选但无法配对的组单列。看到可复核画面后手动开始计时，确认选片时停止。在 `timing.csv` 填实际秒数、主动翻片和主动放大次数，跳过填 `skip`，未完成留空。参与者使用 `review-order.csv`，评估方保管含策略的 `allocation.json`。整体和推荐分层分别报告完整块和用时，覆盖率仍从全部测试组计算。
 
 生产仅使用均值差向量提供辅助推荐。Bradley–Terry 限制在离线运行。Bradley–Terry 试验使用 L2 系数 0.10、胜率偏移门槛 0.02 和至少 5 个带方向的校准组，均值条件沿用本地推荐。实拍验收前根据校准集预注册或更改这些初值，独立测试使用冻结版本。固定样片回放用时 N/A 表示缺少真人计时。程序生成的合成标签仅验证代码。
+
+## 迁移选片偏好
+
+先在旧电脑保存涉及反馈的分析项目，并保留原片。把同一批原片拷到新电脑，用相同模型和设置重新分析并保存项目。使用 README 中配置好的 Python 环境，分别在两台电脑上从源码根目录运行对应命令。打包版的项目目录可通过 `--projects` 指定。
+
+```bash
+# 旧电脑
+python preference_transfer.py --projects "/path/to/old/projects" export preferences.json
+# 新电脑，先预检，再决定是否合并
+python preference_transfer.py --projects "/path/to/new/projects" restore preferences.json
+python preference_transfer.py --projects "/path/to/new/projects" restore preferences.json --apply
+```
+
+归档保存题材、版本、原片内容指纹、人工标签和有效组时间。原片、照片路径、模型特征、标注实验日志和开关设置由各自设备独立保管。预检在内存数据库执行。正式导入前会重新检查匹配及冲突，已有标签优先。版本不合的组、重叠组和标识不唯一的照片保留在离线归档中，匹配后可重新导入。有效组的排序信号由目标机器按当前分析结果重建。归档过往记录依赖当时保存的项目和未被修改的原片。归档可在迁移后手动删除。
 
 ## 待验证的改进
 

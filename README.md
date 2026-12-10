@@ -94,6 +94,8 @@ HEIC、HEIF 和 AVIF 支持分析及预览，浏览器预览使用 JPEG。原文
 
 学习记录保存在项目数据目录下的 `review_preferences.sqlite3`。关闭开关会暂停记录和推荐，打开后继续学习。可以在同一位置清空学习记录，已保存项目的人工标记仍可正常读取。旧版本的分析快照需重新分析，才可用于当前版本的偏好学习。设计取舍和验证计划见[个性化选片可行性分析](PREFERENCE_LEARNING_FEASIBILITY.md)。
 
+换电脑时，可用源码自带的 `preference_transfer.py` 导出偏好标签，预览冲突后再导入。同一原片换过路径或文件名仍可匹配。操作命令和版本要求见[迁移选片偏好](PREFERENCE_LEARNING_DESIGN.md#迁移选片偏好)。
+
 ## 文档入口
 
 | 需要了解 | 文档 |
