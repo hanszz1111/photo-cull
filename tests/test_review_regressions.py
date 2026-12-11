@@ -9,18 +9,18 @@ import unittest
 from types import SimpleNamespace
 from pathlib import Path
 
-from benchmark import FIELDS, REQUIRED_FIELDS, condition_table, read_labels, tally
-from calibrate import collect_decisions, summarize_favorites
-from photo_formats import deduplicate_raw_jpg
-from photo_grouping import detect_burst_groups
-from photo_thresholds import THRESHOLDS
-from photo_workflow import photo_rating
+from tools.benchmark import FIELDS, REQUIRED_FIELDS, condition_table, read_labels, tally
+from tools.calibrate import collect_decisions, summarize_favorites
+from photo_cull.photo_formats import deduplicate_raw_jpg
+from photo_cull.photo_grouping import detect_burst_groups
+from photo_cull.photo_thresholds import THRESHOLDS
+from photo_cull.photo_workflow import photo_rating
 
-ROOT = Path(__file__).resolve().parents[1]
+SOURCE = Path(__file__).resolve().parents[1] / "photo_cull"
 
 
 def source_function(filename, name, class_name=None, **namespace):
-    tree = ast.parse((ROOT / filename).read_text(encoding="utf-8"))
+    tree = ast.parse((SOURCE / filename).read_text(encoding="utf-8"))
     body = tree.body
     if class_name:
         body = next(n for n in body if isinstance(n, ast.ClassDef) and n.name == class_name).body

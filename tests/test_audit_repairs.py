@@ -4,9 +4,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from benchmark import shadow_recommendations, tally
-from photo_metrics import summarize_timings, timing_record
-from photo_thresholds import THRESHOLDS, load_thresholds
+from tools.benchmark import shadow_recommendations, tally
+from photo_cull.photo_metrics import summarize_timings, timing_record
+from photo_cull.photo_thresholds import THRESHOLDS, load_thresholds
 
 
 class AuditRepairsTests(unittest.TestCase):
@@ -61,7 +61,7 @@ class AuditRepairsTests(unittest.TestCase):
     def test_phone_formats_share_orientation_and_preview_contract(self):
         from PIL import Image
         from pillow_heif import HeifImagePlugin  # registers HEIF
-        import app
+        from photo_cull import app
 
         with tempfile.TemporaryDirectory() as folder:
             for extension, codec in (("heic", "HEIF"), ("heif", "HEIF"), ("avif", "AVIF")):
@@ -82,7 +82,7 @@ class AuditRepairsTests(unittest.TestCase):
                             self.assertEqual(response.mimetype, "image/jpeg")
 
     def test_tilt_penalty_reaches_reason_without_altering_score(self):
-        from analyzer import PhotoAnalyzer
+        from photo_cull.analyzer import PhotoAnalyzer
 
         analyzer = PhotoAnalyzer()
         args = (1000, 120, [], 80)

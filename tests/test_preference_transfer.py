@@ -5,8 +5,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-import photo_preferences as pref
-import preference_transfer as transfer
+from photo_cull import photo_preferences as pref
+from tools import preference_transfer as transfer
 from test_photo_preferences import burst
 
 

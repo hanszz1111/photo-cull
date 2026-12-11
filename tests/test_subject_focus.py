@@ -9,11 +9,11 @@ except ImportError:
     cv2 = np = None
 
 if cv2 is not None:
-    from subject_focus import classify_subject_focus, face_review_eyes, main_faces, measure_subject_focus
-    from wildlife_focus import WILDLIFE_PROFILES, classify_wildlife_focus
+    from photo_cull.subject_focus import classify_subject_focus, face_review_eyes, main_faces, measure_subject_focus
+    from photo_cull.wildlife_focus import WILDLIFE_PROFILES, classify_wildlife_focus
 
 from test_review_regressions import source_function
-from photo_workflow import photo_rating
+from photo_cull.photo_workflow import photo_rating
 
 
 @unittest.skipUnless(cv2 is not None, "OpenCV and NumPy required")

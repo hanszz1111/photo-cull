@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
-from wildlife_focus import MODEL_DIR, MODEL_FILES
+from photo_cull.wildlife_focus import MODEL_DIR, MODEL_FILES
 
 
 _SUPERPICKY = (

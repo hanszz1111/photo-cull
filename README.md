@@ -4,7 +4,7 @@
 
 ## 从源码安装
 
-先安装 64 位 Python 3.12。可以安装 Git 后克隆仓库，也可以从 GitHub 的「Code → Download ZIP」下载并解压。安装命令从项目根目录运行，首次安装需要联网下载依赖和模型。批量分析在本机运行；可单独配置[云端复核](README_MAC.md#如何设置云端复核)。
+先安装 64 位 Python 3.12。可以安装 Git 后克隆仓库，也可以从 GitHub 的「Code → Download ZIP」下载并解压。安装命令从项目根目录运行，首次安装需要联网下载依赖和模型。批量分析在本机运行；可单独配置[云端复核](docs/guides/README_MAC.md#如何设置云端复核)。
 
 ```bash
 git clone https://github.com/hanszz1111/photo-cull.git
@@ -72,7 +72,7 @@ py -3.12 -m venv venv
 
 HEIC、HEIF 和 AVIF 支持分析及预览，浏览器预览使用 JPEG。原文件仍用于复制或移动。预览里的「评分说明」可查看六项分数、扣分原因和可用的主体对焦细节。
 
-曝光可疑的 RAW 默认保留，可在「曝光待复核」集中查看，并从「评分说明」查看传感器抽样。满足 EXIF 与相似度条件的疑似包围帧成组保留。具体口径见 [RAW 曝光宽容度与筛片方案](RAW_EXPOSURE_RECOVERY_PLAN.md)。
+曝光可疑的 RAW 默认保留，可在「曝光待复核」集中查看，并从「评分说明」查看传感器抽样。满足 EXIF 与相似度条件的疑似包围帧成组保留。具体口径见 [RAW 曝光宽容度与筛片方案](docs/design/RAW_EXPOSURE_RECOVERY_PLAN.md)。
 
 全屏预览可打开「局部复核」，比较人眼、鸟眼或头部细节。连拍中可将当前照片标为「组内首选」，用 `U` 撤销，保存项目后可以恢复。首选影响复核顺序，保留或废弃请用对应按钮确认。
 
@@ -92,30 +92,29 @@ HEIC、HEIF 和 AVIF 支持分析及预览，浏览器预览使用 JPEG。原文
 
 每种拍摄类型分别学习。双帧连拍的首选可作为偏好样本。更多帧的连拍需要可比的明确保留和废弃配对，闭眼、模糊等缺陷标记只记录人工决定。同一组只计一次。积累至少 5 个可学习的组后，证据充分的同类型连拍会在组内面板标「偏好推荐」，人工首选优先。推荐只影响复核顺序和默认对比帧，技术等级、自动筛选和导出规则照常运行。
 
-在「局部复核」打开同组双图后，可以直接选择「当前更好」「对比图更好」「相当」或「跳过」。明确比较优先用于学习，按 `U` 可以撤销。实现和盲测方案见[个性化复核设计](PREFERENCE_LEARNING_DESIGN.md)。
+在「局部复核」打开同组双图后，可以直接选择「当前更好」「对比图更好」「相当」或「跳过」。明确比较优先用于学习，按 `U` 可以撤销。实现和盲测方案见[个性化复核设计](docs/design/PREFERENCE_LEARNING_DESIGN.md)。
 
-学习记录保存在项目数据目录下的 `review_preferences.sqlite3`。关闭开关会暂停记录和推荐，打开后继续学习。可以在同一位置清空学习记录，已保存项目的人工标记仍可正常读取。旧版本的分析快照需重新分析，才可用于当前版本的偏好学习。设计取舍和验证计划见[个性化选片可行性分析](PREFERENCE_LEARNING_FEASIBILITY.md)。
+学习记录保存在项目数据目录下的 `review_preferences.sqlite3`。关闭开关会暂停记录和推荐，打开后继续学习。可以在同一位置清空学习记录，已保存项目的人工标记仍可正常读取。旧版本的分析快照需重新分析，才可用于当前版本的偏好学习。设计取舍和验证计划见[个性化选片可行性分析](docs/design/PREFERENCE_LEARNING_FEASIBILITY.md)。
 
-换电脑时，可用源码自带的 `preference_transfer.py` 导出偏好标签，预览冲突后再导入。同一原片换过路径或文件名仍可匹配。操作命令和版本要求见[迁移选片偏好](PREFERENCE_LEARNING_DESIGN.md#迁移选片偏好)。
+换电脑时，可用源码自带的 `preference_transfer.py` 导出偏好标签，预览冲突后再导入。同一原片换过路径或文件名仍可匹配。操作命令和版本要求见[迁移选片偏好](docs/design/PREFERENCE_LEARNING_DESIGN.md#迁移选片偏好)。
 
-## 文档入口
+## 仓库结构
 
-| 需要了解 | 文档 |
-|---|---|
-| macOS 安装、日常筛图和常见问题 | [macOS 使用说明](README_MAC.md) |
-| 模块职责、分析顺序、数据和缓存位置 | [项目架构](ARCHITECTURE.md) |
-| 已完成的改动、实测结果与复跑命令 | [开发记录](DEVELOPMENT_LOG.md) |
-| 评分口径调整、兼容性与固定集对比 | [评分链路评审落实记录](SCORING_REVIEW_IMPLEMENTATION.md) |
-| 分阶段验收与待实施工作 | [后续发展路线图](ROADMAP.md) |
-| 美学评分与连拍偏好的研究和实验设计 | [美学模型设计](AESTHETIC_MODEL_DESIGN.md)、[美学模型执行策略](AESTHETIC_EXECUTION_PLAN.md) |
-| 两轮复检处置、源码状态和复现命令 | [发布验证记录](RELEASE_VERIFICATION.md) |
-| 个性化对标、错例回放与验收指标 | [个性化选片可行性分析](PREFERENCE_LEARNING_FEASIBILITY.md) |
-| 生成匿名盲标包、回放三种策略和统计复核时长 | [个性化复核设计与运行命令](PREFERENCE_LEARNING_DESIGN.md#如何运行本地盲测) |
-| 人像、鸟类和选片工具的历史对照 | [同类项目对标与升级记录](UPGRADE_RESEARCH.md) |
+| 目录 | 职责 |
+| --- | --- |
+| `photo_cull/` | Flask 服务、桌面入口、筛图、复核、偏好和导出 |
+| `photo_cull/web/` | 页面模板、JavaScript 和样式 |
+| `tools/` | 离线评估、阈值校准、偏好迁移与模型训练 |
+| `tests/` | 单元测试与合成回归夹具 |
+| `packaging/` | 共用 PyInstaller 配置 |
+| `docs/` | 使用指南、设计路线、评审和发布记录 |
+| `.github/` | 跨平台测试与反馈模板 |
+
+从 [文档索引](docs/README.md) 查阅详细说明。开发、验证和提交约定见 [贡献指南](CONTRIBUTING.md)。根目录保留现有启动、安装和常用工具命令。
 
 ## 测试
 
-固定样片清单、对照报告和局部复核的复跑方式见[开发记录](DEVELOPMENT_LOG.md)。
+固定样片清单、对照报告和局部复核的复跑方式见[开发记录](docs/releases/DEVELOPMENT_LOG.md)。
 
 用同一个虚拟环境运行以下命令。冒烟脚本使用临时目录，可以加 `--raw` 测试本地 RAW，脚本会先复制样片。
 

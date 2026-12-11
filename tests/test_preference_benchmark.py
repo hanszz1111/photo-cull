@@ -2,8 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import benchmark
-import preference_benchmark as study
+from tools import benchmark
+from tools import preference_benchmark as study
 from test_photo_preferences import burst
 
 

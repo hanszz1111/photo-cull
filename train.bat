@@ -7,12 +7,13 @@ echo   ============================================
 echo     AVA Aesthetic Model Training
 echo   ============================================
 echo.
-echo   GPU: NVIDIA RTX 3060 (CUDA 12.4)
-echo   Python: conda photo-cull (3.12)
+echo   Python: active environment or local venv
 echo.
 echo   Optional: train.bat --subset 20000
 echo   ============================================
 echo.
 
-C:\Users\yh\miniconda3\envs\photo-cull\python.exe "%~dp0train_aesthetic.py" %*
-pause
+set "CULL_PYTHON=python"
+if not defined VIRTUAL_ENV if not defined CONDA_PREFIX if exist "venv\Scripts\python.exe" set "CULL_PYTHON=%CD%\venv\Scripts\python.exe"
+"%CULL_PYTHON%" "%~dp0train_aesthetic.py" %*
+exit /b %ERRORLEVEL%

@@ -17,3 +17,13 @@ __pycache__/
 *.pth
 *.task
 *.lnk
+
+# Local caches, labels and distribution output
+/.pytest_cache/
+/.coverage
+/htmlcov/
+/models/
+/benchmarks/
+/AI智能筛图*_portable.zip
+*.sqlite3
+*.sqlite3-*

@@ -8,12 +8,12 @@ from xml.etree import ElementTree
 import cv2
 import numpy as np
 
-from analyzer import PhotoAnalyzer
-from photo_grouping import detect_burst_groups
-from photo_metrics import clip_stats, exposure_severity
-from photo_preferences import _delta, comparable, mean_evidence, mean_weights, missing_features
-from photo_thresholds import THRESHOLDS, load_thresholds
-from photo_workflow import export_sidecars
+from photo_cull.analyzer import PhotoAnalyzer
+from photo_cull.photo_grouping import detect_burst_groups
+from photo_cull.photo_metrics import clip_stats, exposure_severity
+from photo_cull.photo_preferences import _delta, comparable, mean_evidence, mean_weights, missing_features
+from photo_cull.photo_thresholds import THRESHOLDS, load_thresholds
+from photo_cull.photo_workflow import export_sidecars
 from test_photo_preferences import burst
 
 
@@ -119,7 +119,7 @@ class ScoringReviewTests(unittest.TestCase):
         self.assertEqual(one, duplicate)
         from unittest.mock import patch
         lines = np.array([[[0, 0, 200, 17]], [[0, 40, 200, 22]], [[0, 80, 200, 97]]])
-        with patch("analyzer.cv2.HoughLinesP", return_value=lines):
+        with patch("photo_cull.analyzer.cv2.HoughLinesP", return_value=lines):
             self.assertEqual(self.analyzer._detect_tilt(gray), 0)
 
     def test_missing_preference_evidence_and_version_mismatch(self):

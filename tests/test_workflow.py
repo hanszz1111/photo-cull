@@ -4,7 +4,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from xml.etree import ElementTree as ET
 
-from photo_workflow import export_photos, export_sidecars, iter_analysis_jobs, project_favorites, project_subject_choices, read_job, save_job
+from photo_cull.photo_workflow import export_photos, export_sidecars, iter_analysis_jobs, project_favorites, project_subject_choices, read_job, save_job
 from test_review_regressions import source_function
 from types import SimpleNamespace
 import threading

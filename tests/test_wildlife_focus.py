@@ -10,7 +10,7 @@ except ImportError:
     cv2 = np = None
 
 if cv2 is not None:
-    from wildlife_focus import WildlifeFocus, classify_wildlife_focus, corroborates_eye, measure_landmarks
+    from photo_cull.wildlife_focus import WildlifeFocus, classify_wildlife_focus, corroborates_eye, measure_landmarks
 
 
 @unittest.skipUnless(cv2 is not None, "OpenCV and NumPy required")

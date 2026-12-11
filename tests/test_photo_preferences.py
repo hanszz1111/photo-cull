@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 from contextlib import closing
 
-import photo_preferences as preferences
+from photo_cull import photo_preferences as preferences
 
 
 def burst(number, *, kind="burst", candidate_focus=2.0):
@@ -144,7 +144,7 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual(preferences.settings(self.root, reset=True)["pairs"], 0)
 
     def test_pair_api_gates_snapshot_and_invalid_technical_pair(self):
-        import app
+        from photo_cull import app
 
         rows = burst(1)
         route = "/api/preferences/pair"
@@ -184,7 +184,7 @@ class PreferenceTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM blind_feedback").fetchone()[0], 0)
 
     def test_api_uses_current_rows_and_profile(self):
-        import app
+        from photo_cull import app
 
         rows = burst(1)
         with (patch.object(app, "_PROJECT_DIR", self.root),
