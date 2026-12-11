@@ -28,6 +28,7 @@
     <span id="headerTitle" class="header-title"></span>
   </div>
   <div class="header-actions" id="headerActions">
+    <button class="btn btn-sm btn-ghost" type="button" id="openFeedback" aria-haspopup="dialog" aria-label="建议与反馈"><span class="feedback-full-label">建议与反馈</span><span class="feedback-short-label" aria-hidden="true">反馈</span></button>
     <details class="model-status" id="modelStatus">
       <summary class="btn btn-sm btn-ghost" id="modelStatusSummary">模型状态</summary>
       <ul id="modelStatusList"><li>正在检查…</li></ul>
@@ -235,6 +236,7 @@
     <details class="rating-details" id="previewRating">
       <summary class="btn btn-sm btn-ghost">评分说明</summary>
       <div id="previewRatingContent"></div>
+      <button class="btn btn-sm btn-ghost" type="button" id="reportRecognition" aria-haspopup="dialog">反馈识别结果</button>
       <div id="previewCloudReview" class="preview-cloud-review" hidden>
         <button class="btn btn-sm btn-ghost" type="button" id="btnLLMReview">云端复核</button>
         <p id="llmResult" role="status" hidden></p>
@@ -382,7 +384,47 @@
   <div class="drag-overlay-hint">支持文件夹或多个文件</div>
 </div>
 
+<dialog class="export-dialog feedback-dialog" id="feedbackDialog" aria-labelledby="feedbackTitle">
+  <div class="feedback-heading">
+    <h2 id="feedbackTitle">建议与反馈</h2>
+    <button class="preview-btn-icon" type="button" id="feedbackClose" aria-label="关闭反馈"><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
+  </div>
+  <form id="feedbackForm">
+    <label for="feedbackType">类型</label>
+    <select id="feedbackType">
+      <option value="feature">功能建议</option>
+      <option value="bug">使用问题</option>
+      <option value="recognition">识别错例</option>
+    </select>
+    <label for="feedbackSubject">标题</label>
+    <input id="feedbackSubject" type="text" required maxlength="100" autofocus>
+    <label for="feedbackDescription">说明</label>
+    <p id="feedbackHint" class="feedback-hint"></p>
+    <textarea id="feedbackDescription" rows="4" required maxlength="3000" aria-describedby="feedbackHint"></textarea>
+    <label class="feedback-context" id="feedbackContextRow" hidden>
+      <input id="feedbackIncludeContext" type="checkbox">
+      附带当前照片的判定摘要
+    </label>
+    <p class="feedback-hint">GitHub 问题公开可见。照片和路径不会自动附带，请检查手动填写的内容。</p>
+    <div class="feedback-actions">
+      <button class="btn btn-primary" type="submit">预览反馈</button>
+    </div>
+  </form>
+  <section id="feedbackPreview" hidden aria-label="反馈预览">
+    <label for="feedbackDraft">将提交的内容</label>
+    <textarea id="feedbackDraft" rows="9" readonly></textarea>
+    <p class="feedback-hint">打开 GitHub 后，登录并确认发布。也可以复制草稿稍后提交。</p>
+    <div class="feedback-actions">
+      <button class="btn btn-ghost" type="button" id="feedbackEdit">继续编辑</button>
+      <button class="btn btn-ghost" type="button" id="feedbackCopy">复制草稿</button>
+      <a class="btn btn-primary" id="feedbackSubmit" target="_blank" rel="noopener noreferrer">在 GitHub 打开</a>
+    </div>
+    <p id="feedbackStatus" role="status"></p>
+  </section>
+</dialog>
+
 <!-- ====== Scripts ====== -->
 <script src="/static/js/app.js"></script>
+<script src="/static/js/feedback.js"></script>
 </body>
 </html>

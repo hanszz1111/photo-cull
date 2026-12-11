@@ -1945,7 +1945,7 @@ document.getElementById('btnLLMReview').addEventListener('click', async () => {
 
 // ====== Keyboard Shortcuts ======
 document.addEventListener('keydown', (e) => {
-    if (state.view !== 'review') return;
+    if (state.view !== 'review' || document.getElementById('feedbackDialog').open) return;
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
 
     const hasSelection = state.selectedIndex >= 0 && state.reviewResults.length > 0;

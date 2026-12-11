@@ -614,3 +614,35 @@ kbd { color: inherit; opacity: .8; font: inherit; font-size: 10px; border: 1px s
 .blind-focus #focusReviewResetFace,
 .blind-focus .focus-review-evidence { display: none !important; }
 .blind-focus .preview-topbar { justify-content: flex-end; }
+
+/* Feedback shares the export dialog surface and standard controls. */
+.feedback-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.feedback-heading h2 { margin: 0; }
+.feedback-dialog :is(form, section) { display: grid; gap: 8px; }
+.feedback-dialog label { font-weight: 600; }
+.feedback-dialog :is(select, input[type="text"], textarea) {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  margin-bottom: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font: inherit;
+}
+.feedback-dialog textarea { resize: vertical; }
+.feedback-dialog .feedback-context { display: flex; align-items: center; gap: 6px; font-weight: 400; }
+.feedback-hint, #feedbackStatus { color: var(--text-muted); font-size: 13px; }
+.feedback-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.feedback-actions a { text-decoration: none; }
+#feedbackStatus:empty, .feedback-short-label { display: none; }
+#reportRecognition { margin-top: 8px; }
+@media (max-width: 580px) {
+  .feedback-full-label { display: none; }
+  .feedback-short-label { display: inline; }
+  .feedback-dialog { padding: 16px; }
+  .header .logo > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+  #openFeedback { padding-inline: 8px; }
+}
