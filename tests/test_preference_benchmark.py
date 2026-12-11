@@ -76,7 +76,7 @@ class PreferenceBenchmarkTests(unittest.TestCase):
             self.assertEqual(timing["median_time_reduction_interval"], [.25, .25])
             report = root / "report.md"
             study.report(scores, report, trial / "result.json")
-            self.assertIn("25.0%", report.read_text())
+            self.assertIn("25.0%", report.read_text(encoding="utf-8"))
 
     def test_critical_denominator_distinguishes_regression_from_both_missed(self):
         records = [
