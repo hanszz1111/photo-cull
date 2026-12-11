@@ -26,7 +26,7 @@ from photo_grouping import detect_burst_groups
 from photo_metrics import append_metrics, summarize_timings, timing_record
 import photo_preferences
 from photo_previews import _encode_focus_crop, _encode_thumbnail, _read_image, _read_review_image
-from photo_thresholds import THRESHOLDS_CACHE_KEY
+from photo_thresholds import THRESHOLDS, THRESHOLDS_CACHE_KEY
 from photo_workflow import read_job, save_job, export_sidecars, export_photos, iter_analysis_jobs, project_subject_choices, project_favorites
 from wildlife_focus import WILDLIFE_PROFILES
 
@@ -47,7 +47,7 @@ def _base_model_key():
     return fingerprint.hexdigest()[:16]
 
 
-_ANALYSIS_CACHE_VERSION = f"2026.12.09-v13:{_base_model_key()}:{THRESHOLDS_CACHE_KEY}"
+_ANALYSIS_CACHE_VERSION = f"2026.12.10-v15:{_base_model_key()}:{THRESHOLDS_CACHE_KEY}"
 _default_projects = (Path.home() / ".photo-cull" if getattr(sys, "frozen", False)
                      else Path(_get_base_dir())) / "projects"
 _PROJECT_DIR = Path(os.environ.get("AI_CULL_PROJECT_DIR") or _default_projects)
@@ -207,7 +207,7 @@ def _check_rate_limit():
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", ratings=THRESHOLDS["scoring"]["ratings"])
 
 
 @app.route("/api/scan", methods=["POST"])

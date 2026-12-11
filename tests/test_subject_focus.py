@@ -13,6 +13,7 @@ if cv2 is not None:
     from wildlife_focus import WILDLIFE_PROFILES, classify_wildlife_focus
 
 from test_review_regressions import source_function
+from photo_workflow import photo_rating
 
 
 @unittest.skipUnless(cv2 is not None, "OpenCV and NumPy required")
@@ -143,6 +144,7 @@ class SubjectFocusTests(unittest.TestCase):
         classify = source_function("analyzer.py", "classify", "PhotoAnalyzer",
                                    classify_subject_focus=classify_subject_focus,
                                    classify_wildlife_focus=classify_wildlife_focus,
+                                   photo_rating=photo_rating,
                                    WILDLIFE_PROFILES=WILDLIFE_PROFILES)
         category = source_function("analyzer.py", "_compute_category", "PhotoAnalyzer",
                                    WILDLIFE_PROFILES=WILDLIFE_PROFILES)

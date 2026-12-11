@@ -12,10 +12,12 @@ from uuid import uuid4
 MIN_GROUPS = 5
 MAX_GROUPS = 200
 MIN_MARGIN = 0.015
-FEATURE_VERSION = "pair-v2"
+FEATURE_VERSION = "pair-v3"
 FEATURE_NOISE_FLOOR = 0.03
 FEATURE_NORMALIZATION_FLOOR = 0.15
-FEATURES = ("nima_score", "composition_score_sub", "brightness_score", "color_score", "contrast_score")
+FEATURE_WEIGHTS = {"nima_score": None, "composition_score_sub": "composition",
+                   "brightness_score": "brightness", "color_score": "color", "contrast_score": "contrast"}
+FEATURES = tuple(FEATURE_WEIGHTS)
 
 
 def _digest(value):
@@ -40,6 +42,8 @@ def _eligible(row):
 def comparable(a, b):
     if not (_eligible(a) and _eligible(b)):
         return False
+    if (a.get("ai_detail") or {}).get("scoring_version") != (b.get("ai_detail") or {}).get("scoring_version"):
+        return False
     left, right = (row["subject_focus"] for row in (a, b))
     if (left.get("source"), left.get("status"), left.get("evidence")) != (
         right.get("source"), right.get("status"), right.get("evidence")
@@ -58,9 +62,9 @@ def _features(row):
     detail = row.get("ai_detail") or {}
     weights = detail.get("weights_used") or {}
     values = []
-    for index, (key, dimension) in enumerate(zip(FEATURES, ("", "composition", "brightness", "color", "contrast"))):
+    for key, dimension in FEATURE_WEIGHTS.items():
         value = detail.get(key)
-        maximum = 100 if index == 0 else weights.get(dimension)
+        maximum = 100 if dimension is None else weights.get(dimension)
         values.append(max(0., min(1., value / maximum))
                       if type(value) in (int, float) and math.isfinite(value)
                       and type(maximum) in (int, float) and math.isfinite(maximum) and maximum > 0 else None)
@@ -68,7 +72,17 @@ def _features(row):
 
 
 def _delta(a, b):
-    return [0. if left is None or right is None else left - right for left, right in zip(a, b)]
+    return [None if left is None or right is None else left - right for left, right in zip(a, b)]
+
+
+def missing_features(values):
+    return [name for name, value in zip(FEATURES, values) if value is None]
+
+
+def shared_dot(weights, values):
+    available = [(weight, value) for weight, value in zip(weights, values)
+                 if weight is not None and value is not None]
+    return sum(weight * value for weight, value in available)
 
 
 def _groups(rows):
@@ -250,6 +264,7 @@ def _update_sample(conn, profile, burst, rows, version, *, updated_at=None):
             pairs = [(keys[favorite], keys[other])]
     explicit = conn.execute("""SELECT first, second, result FROM pair_choices
                                WHERE profile=? AND burst=? AND version=?""", (profile, burst, version)).fetchall()
+    features = {row["file"]: _features(row) for row in rows}
     signals = []
     if explicit:
         pairs = []
@@ -261,10 +276,10 @@ def _update_sample(conn, profile, burst, rows, version, *, updated_at=None):
                     or "technical_discard" in (actions.get(first), actions.get(second))):
                 continue
             if result == "tie":
-                signals.append([0.] * len(FEATURES))
+                delta = _delta(features[left["file"]], features[right["file"]])
+                signals.append([None if value is None else 0. for value in delta])
             else:
                 pairs.append((left, right) if result == "first" else (right, left))
-    features = {row["file"]: _features(row) for row in rows}
     signals.extend(_delta(features[a["file"]], features[b["file"]]) for a, b in pairs if comparable(a, b))
     signal = summarize_signals(signals)
     if signal is None:
@@ -283,19 +298,29 @@ def _update_sample(conn, profile, burst, rows, version, *, updated_at=None):
 def summarize_signals(signals):
     if not signals:
         return None
-    mean = [sum(column) / len(signals) for column in zip(*signals)]
-    magnitude = math.sqrt(sum(value * value for value in mean))
-    return [n / max(FEATURE_NORMALIZATION_FLOOR, magnitude) for n in mean] if magnitude >= FEATURE_NOISE_FLOOR else None
+    mean = mean_weights(signals)
+    magnitude = math.sqrt(sum(value * value for value in mean if value is not None))
+    if magnitude < FEATURE_NOISE_FLOOR:
+        return None
+    return [None if value is None else value / max(FEATURE_NORMALIZATION_FLOOR, magnitude) for value in mean]
 
 
 def mean_weights(signals):
-    return [sum(column) / len(signals) for column in zip(*signals)] if signals else [0.] * len(FEATURES)
+    means = []
+    for column in zip(*signals):
+        observed = [value for value in column if value is not None]
+        means.append(sum(observed) / len(observed) if observed else None)
+    return means if signals else [None] * len(FEATURES)
 
 
 def mean_evidence(signals, weights, delta):
-    margin = sum(a * b for a, b in zip(weights, delta))
-    agreement = sum(sum(a * b for a, b in zip(signal, delta)) > 1e-9 for signal in signals)
-    return margin, agreement
+    observed = sum(abs(weight) for weight, value in zip(weights, delta)
+                   if weight is not None and value is not None)
+    margin = shared_dot(weights, delta) / observed if observed else 0.
+    votes = [shared_dot(signal, delta) for signal in signals if any(
+        weight is not None and abs(weight) > 1e-9 and value is not None
+        for weight, value in zip(signal, delta))]
+    return margin, sum(vote > 1e-9 for vote in votes), len(votes)
 
 
 def recommendations(directory, profile, rows, *, version=FEATURE_VERSION, diagnostics=None):
@@ -329,18 +354,25 @@ def recommendations(directory, profile, rows, *, version=FEATURE_VERSION, diagno
         scored = []
         comparable_count = 0
         any_margin = False
+        has_evidence = False
+        missing = set()
         for row in members:
             if row is baseline or not comparable(row, baseline):
                 continue
             comparable_count += 1
             delta = _delta(_features(row), base)
-            margin, agreement = mean_evidence(signals, weights, delta)
+            margin, agreement, votes = mean_evidence(signals, weights, delta)
+            if votes < MIN_GROUPS:
+                missing.update(missing_features(delta))
+                continue
+            has_evidence = True
             any_margin |= margin >= MIN_MARGIN
-            if margin >= MIN_MARGIN and agreement * 3 >= len(signals) * 2:
+            if margin >= MIN_MARGIN and agreement * 3 >= votes * 2:
                 scored.append((margin, -row.get("burst_group_rank", 0), row["file"]))
         if scored:
             output[baseline["file"]] = max(scored)[2]
         elif diagnostics is not None:
             diagnostics[group] = ("incomparable" if not comparable_count else
+                                  "missing_features" if missing and not has_evidence else
                                   "conflicting_signals" if any_margin else "small_margin")
     return output

@@ -201,7 +201,8 @@ def run(manifest_path, output, strictness, workers, blur, duplicate, detect_eyes
         "source_sha256": {name: file_digest(base / name) for name in
                           ("analyzer.py", "app.py", "photo_formats.py", "photo_grouping.py",
                            "subject_focus.py", "wildlife_focus.py", "photo_workflow.py",
-                           "photo_thresholds.py", "photo_previews.py", "photo_models.py", "thresholds.json", "benchmark.py")},
+                           "photo_thresholds.py", "photo_previews.py", "photo_models.py", "photo_exposure.py",
+                           "thresholds.json", "benchmark.py")},
         "models_sha256": {str(path): file_digest(path) for path in models if path.is_file()},
         "environment": {"platform": platform.platform(), "python": platform.python_version(),
                         "cpu": platform.machine(), "logical_cpus": os.cpu_count(),
@@ -233,6 +234,7 @@ def run(manifest_path, output, strictness, workers, blur, duplicate, detect_eyes
                     "grade", "action", "category", "technical_category", "burst_group_id",
                     "burst_group_rank", "burst_group_kind", "burst_group_best", "stars", "ai_score")}
                     | {"nima_score": (r.get("ai_detail") or {}).get("nima_score")}
+                    | ({"raw_exposure": r["raw_exposure"]} if r.get("raw_exposure") else {})
                     | ({"aesthetic_recommendation": recommendations.get(r["file"], {"reason": "not_a_burst"})}
                        if aesthetic_mode == "shadow" else {})
                     | {"focus_status": (r.get("subject_focus") or {}).get("status"),
@@ -321,7 +323,7 @@ def tally(session, labels, files=None):
     for file in session["files"] if files is None else files:
         prediction = session["predictions"].get(file) or {}
         category = prediction.get("technical_category") or prediction.get("category")
-        review = category in ("focus_review", "closed_eyes_review")
+        review = category in ("focus_review", "closed_eyes_review", "exposure_review")
         rejected = prediction.get("grade") == "D" and prediction.get("action") == "discard"
         stats["analyzed"] += bool(prediction)
         stats["review"] += review
@@ -348,7 +350,7 @@ def tally(session, labels, files=None):
                 stats[field + "_hit"] += category in categories
                 stats[field + "_hard"] += category in categories and rejected
         group = prediction.get("burst_group_id")
-        if group and prediction.get("burst_group_kind") != "similar" and label["scene"]:
+        if group and prediction.get("burst_group_kind", "burst") == "burst" and label["scene"]:
             groups.setdefault(group, []).append(label["scene"])
         if label["favorite"] == "yes" and label["scene"]:
             stats["favorite"] += 1

@@ -3,6 +3,7 @@ import ast
 import csv
 from collections import OrderedDict
 import json
+import math
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ from benchmark import FIELDS, REQUIRED_FIELDS, condition_table, read_labels, tal
 from calibrate import collect_decisions, summarize_favorites
 from photo_formats import deduplicate_raw_jpg
 from photo_grouping import detect_burst_groups
+from photo_thresholds import THRESHOLDS
+from photo_workflow import photo_rating
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -119,7 +122,8 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(summarize_favorites(root), {2: 1} if i == 1 else {1: 1} if i == 2 else {})
 
     def test_batch_never_promotes_defects(self):
-        adjust = source_function("analyzer.py", "batch_adjust_grades", "PhotoAnalyzer")
+        adjust = source_function("analyzer.py", "batch_adjust_grades", "PhotoAnalyzer",
+                                 math=math, SCORING=THRESHOLDS["scoring"])
         rows = [dict(grade="D", category="blurred", ai_score=90, action="discard")]
         rows += [dict(grade="C", category="closed_eyes_review", ai_score=80, action="discard")]
         rows += [dict(grade="B", category="selected", ai_score=60-i, action="keep") for i in range(6)]
@@ -172,7 +176,8 @@ class ReviewTests(unittest.TestCase):
                 rows = [dict(file="a1.jpg", phash="00", grade="B", category="selected", action="keep"),
                         dict(file="a2.jpg", phash="00", grade="C", category=category, action="keep")]
                 detect_burst_groups(rows)
-                classify = source_function("analyzer.py", "classify_categories_batch", "PhotoAnalyzer")
+                classify = source_function("analyzer.py", "classify_categories_batch", "PhotoAnalyzer",
+                                           photo_rating=photo_rating)
                 classify(None, rows)
                 self.assertFalse(rows[1]["burst_group_best"])
                 self.assertEqual((rows[1]["category"], rows[1]["action"]), (category, "keep"))

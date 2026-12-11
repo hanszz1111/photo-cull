@@ -6,7 +6,7 @@
 <title>AI 智能筛图工具 v2.0</title>
 <link rel="stylesheet" href="/static/css/style.css">
 </head>
-<body>
+<body data-photo-ratings='{{ ratings | tojson }}'>
 
 <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <symbol id="icon-frame" viewBox="0 0 24 24"><path d="M9 4H5a1 1 0 0 0-1 1v4m15 0V5a1 1 0 0 0-1-1h-4m0 15h4a1 1 0 0 0 1-1v-4M4 14v4a1 1 0 0 0 1 1h4"/><circle cx="11.5" cy="11.5" r="3.5"/></symbol>
@@ -181,6 +181,7 @@
           <button class="filter-chip" data-filter="eye_sharp" aria-pressed="false" hidden>眼部清晰</button>
           <button class="filter-chip" data-filter="closed_eye" aria-pressed="false">闭眼</button>
           <button class="filter-chip" data-filter="eyes_review" aria-pressed="false">眼睛开合待复核</button>
+          <button class="filter-chip" data-filter="exposure_review" aria-pressed="false">曝光待复核</button>
           <button class="filter-chip" data-filter="overexposed" aria-pressed="false">过曝</button>
           <button class="filter-chip" data-filter="underexposed" aria-pressed="false">欠曝</button>
           <button class="filter-chip" data-filter="empty" aria-pressed="false">空镜</button>

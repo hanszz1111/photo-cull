@@ -17,12 +17,15 @@ from mediapipe import Image as MpImage, ImageFormat
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python.vision import FaceLandmarker, FaceLandmarkerOptions
 from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTaskRunningMode
+from photo_exposure import raw_exposure_settings, read_raw_exposure, review_direction
 from photo_formats import PHONE_EXTS, RAW_EXTS, SUPPORTED_EXTS, deduplicate_raw_jpg
 from photo_grouping import hamming_distance
 from photo_models import (AestheticScorer, AnimalDetector, EyeClosedDetector, YOLOv8Detector,
                           _create_ort_session, _get_base_dir)
 from photo_previews import open_phone_image, read_phone_image
-from photo_thresholds import THRESHOLDS
+from photo_metrics import clip_stats, exposure_severity
+from photo_thresholds import DIMENSIONS, THRESHOLDS, THRESHOLDS_CACHE_KEY
+from photo_workflow import photo_rating
 from subject_focus import classify_subject_focus, face_review_eyes, main_faces, measure_subject_focus
 from install_portrait_model import MODEL_DIR as PORTRAIT_MODEL_DIR, MODEL_FILENAME as PORTRAIT_MODEL_FILENAME
 from wildlife_focus import WILDLIFE_PROFILES, WildlifeFocus, classify_wildlife_focus
@@ -30,18 +33,9 @@ from wildlife_focus import WILDLIFE_PROFILES, WildlifeFocus, classify_wildlife_f
 
 STRICTNESS_PRESETS = THRESHOLDS["presets"]
 
-# ---- v3.0 新增：方案 A 微调参数 ----
-
-# 软分类过渡区间 [低阈值, 高阈值]，在区间内权重线性插值
-SOFT_PORTRAIT_RANGE = (3.0, 5.0)       # max_face_ratio 在此区间 → portrait/casual 混合
-SOFT_GROUP_RANGE = (1.0, 2.5)          # max_face_ratio 在此区间 → group/casual 混合
-
-# 逆光检测：人脸亮度 / 背景亮度 < 此值视为逆光
-BACKLIT_FACE_BG_RATIO = 0.6
-
-# 低饱和风格保护：sat_mean < 此值 且 灰度 std > 此值 视为刻意低饱和
-LOW_SAT_MEAN_TH = 25
-LOW_SAT_GRAYSTD_TH = 40
+SCORING = THRESHOLDS["scoring"]
+SOFT_PORTRAIT_RANGE = SCORING["soft_portrait_range"]
+SOFT_GROUP_RANGE = SCORING["soft_group_range"]
 
 
 def perceptual_hash(image, hash_size=16):
@@ -89,6 +83,24 @@ def extract_exif_datetime(filepath):
         pass
 
     return None
+
+
+def extract_raw_metadata(filepath):
+    """Read date and exposure settings together for RAW burst analysis."""
+    try:
+        import exifread
+        with open(filepath, "rb") as stream:
+            tags = exifread.process_file(stream, details=False)
+    except (OSError, ValueError, TypeError, IndexError):
+        return None, None
+    tag = tags.get("EXIF DateTimeOriginal") or tags.get("Image DateTime")
+    taken = None
+    if tag:
+        try:
+            taken = datetime.strptime(str(tag).strip(), "%Y:%m:%d %H:%M:%S")
+        except ValueError:
+            pass
+    return taken, raw_exposure_settings(tags)
 
 
 def _to_native(obj):
@@ -959,14 +971,16 @@ class PhotoAnalyzer:
 
         h, w = img.shape[:2]
         output_w, output_h = w, h
-        if path.suffix.lower() not in RAW_EXTS:
+        is_raw = path.suffix.lower() in RAW_EXTS
+        if not is_raw:
             try:
                 from PIL import Image
                 with Image.open(str(path)) as header:
                     output_w, output_h = header.size
             except Exception:
                 pass
-        exif_dt = extract_exif_datetime(filepath)
+        exif_dt, exposure_settings = (extract_raw_metadata(path) if is_raw
+                                      else (extract_exif_datetime(path), None))
 
         # 为提升性能，将大图缩小
         max_dim = 1600
@@ -1022,14 +1036,14 @@ class PhotoAnalyzer:
                 mark("portrait_recovery")
 
         brightness = round(gray.mean(), 1)
-        dark_ratio = round((gray < 10).sum() / gray.size, 4)
-        bright_ratio = round((gray > 250).sum() / gray.size, 4)
 
         # ---- 局部锐度检测（虚焦判定）----
         max_local_sharpness = self._get_max_local_sharpness(gray)
 
         # ---- 曝光分析 ----
         exposure = self._exposure_analysis(gray, img_small, faces)
+        dark_ratio = exposure["shadow_clip_pct"]
+        bright_ratio = exposure["highlight_clip_pct"]
 
         # ---- 空镜检测 ----
         empty_scene = self._detect_empty_scene(gray, full_lap_var=sharpness_var)
@@ -1074,6 +1088,16 @@ class PhotoAnalyzer:
                 face_entry["ocec_left_closed"] = ocec_result.get("left_eye", {}).get("is_closed", None) if ocec_result.get("left_eye") else None
                 face_entry["ocec_right_closed"] = ocec_result.get("right_eye", {}).get("is_closed", None) if ocec_result.get("right_eye") else None
             face_results.append(face_entry)
+
+        raw_exposure = None
+        if is_raw:
+            primary = main_faces(face_results)
+            direction = review_direction({"brightness": brightness, "exposure_analysis": exposure},
+                                         self.th, primary[0] if primary else None)
+            if direction:
+                raw_exposure = {"direction": direction, **read_raw_exposure(path)}
+            if timings is not None:
+                mark("raw_exposure")
 
         # ---- 动物质量分析 ----
         animal_results = []
@@ -1123,9 +1147,6 @@ class PhotoAnalyzer:
             if landmarks:
                 portrait_score = PortraitScorer.score(img_small, main_rect, landmarks)
 
-        # ---- 方案 C: 升级构图评分 ----
-        comp_score, tilt_penalty = self._composition_score(img_small, faces, gray, negative_space=negative_space)
-
         # ---- 感知哈希 ----
         phash = perceptual_hash(img_small)
 
@@ -1133,6 +1154,8 @@ class PhotoAnalyzer:
         ed = empty_scene.get("edge_density", 0) if empty_scene else 0
         lv = empty_scene.get("laplacian_var", 0) if empty_scene else 0
         content_type = self._classify_content(img_small, gray, faces, sharpness, ed, lv, animals=animal_results, persons=persons)
+        comp_score, tilt_penalty = self._composition_score(img_small, faces, gray, negative_space=negative_space,
+                                                          content_type=content_type["type"])
         if timings is not None:
             mark("scene_scoring")
 
@@ -1169,6 +1192,7 @@ class PhotoAnalyzer:
             "composition_score": comp_score,
             "exif_datetime": exif_dt.isoformat() if exif_dt else None,
             "exposure_analysis": exposure,
+            **({"raw_exposure": raw_exposure, "exposure_settings": exposure_settings} if is_raw else {}),
             "empty_scene": empty_scene,
             "content_type": content_type["type"],
             "content_type_detail": content_type,
@@ -1184,7 +1208,7 @@ class PhotoAnalyzer:
 
     # ---- 方案 C: 升级构图评分 ----
 
-    def _composition_score(self, image, faces, gray, *, negative_space):
+    def _composition_score(self, image, faces, gray, *, negative_space, content_type="general"):
         """v3.0 构图评分：显著性主体 + 三分法 + 留白 + 倾斜检测。
 
         对肖像类型侧重人脸位置，对其他类型使用显著性检测找到视觉主体。
@@ -1198,9 +1222,17 @@ class PhotoAnalyzer:
         subject_centers = []
 
         # 1. 人脸中心点（肖像优先）
-        for face in faces:
-            fx, fy, fw, fh = face[0], face[1], face[2], face[3]
-            subject_centers.append((fx + fw / 2, fy + fh / 2))
+        boxes = []
+        for fx, fy, fw, fh, *_ in sorted(faces, key=lambda face: face[2] * face[3], reverse=True):
+            area = fw * fh
+            for x, y, width, height in boxes:
+                shared = (max(0, min(fx + fw, x + width) - max(fx, x))
+                          * max(0, min(fy + fh, y + height) - max(fy, y)))
+                if shared > .5 * (area + width * height - shared):
+                    break
+            else:
+                boxes.append((fx, fy, fw, fh))
+                subject_centers.append((fx + fw / 2, fy + fh / 2))
 
         # 2. 显著性主体（非肖像类型的补充）
         if not subject_centers:
@@ -1219,6 +1251,7 @@ class PhotoAnalyzer:
         third_y = [h / 3, 2 * h / 3]
 
         # --- 主体三分法评分 ---
+        thirds_scores = []
         for cx, cy in subject_centers:
             min_dist = float('inf')
             for tx in third_x:
@@ -1226,10 +1259,12 @@ class PhotoAnalyzer:
                     dist = math.sqrt((cx - tx) ** 2 + (cy - ty) ** 2)
                     min_dist = min(min_dist, dist)
             proximity = max(0, 1 - min_dist / (diag * 0.3))
-            score += int(proximity * 25)
+            thirds_scores.append(proximity * 25)
+        if thirds_scores:
+            score += int(sum(thirds_scores) / len(thirds_scores))
 
         # --- 倾斜检测 ---
-        tilt_penalty = self._detect_tilt(gray)
+        tilt_penalty = self._detect_tilt(gray) if content_type in ("architecture", "landscape") else 0
         score -= tilt_penalty
 
         # --- 留白评分 ---
@@ -1264,17 +1299,16 @@ class PhotoAnalyzer:
 
         angles = []
         for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
-            angle = abs(math.degrees(math.atan2(y2 - y1, x2 - x1)))
-            # 只关注接近水平 (±10°) 或接近垂直 (±10°) 的线
-            if angle < 10 or angle > 170:
-                angles.append(min(angle, 180 - angle))
-            elif 80 < angle < 100:
-                angles.append(abs(angle - 90))
-
+            angle = (math.degrees(math.atan2(y2 - y1, x2 - x1)) + 90) % 180 - 90
+            if abs(angle) < 10:  # consistent near-horizontal lines indicating a horizon
+                angles.append(angle)
         if len(angles) < 3:
             return 0
-
-        mean_angle = np.mean(angles)
+        center = float(np.median(angles))
+        consistent = [angle for angle in angles if abs(angle - center) <= 2]
+        if len(consistent) < 3 or len(consistent) * 3 < len(angles) * 2:
+            return 0
+        mean_angle = abs(float(np.mean(consistent)))
         if mean_angle > 2.0:
             return min(10, int(mean_angle * 2))
         elif mean_angle > 1.0:
@@ -1300,10 +1334,8 @@ class PhotoAnalyzer:
         检测背光人像（人脸暗但背景亮）→ 标记为 backlit 而非 underexposed。
         """
         h, w = gray_image.shape[:2]
-        hist = cv2.calcHist([gray_image], [0], None, [256], [0, 256]).flatten()
-        total = hist.sum() or 1
-        shadow_clip = float(hist[0:6].sum() / total)
-        highlight_clip = float(hist[250:256].sum() / total)
+        pixels = clip_stats(gray_image)
+        shadow_clip, highlight_clip = pixels["shadow"], pixels["highlight"]
 
         # 3×3 分区分析
         zone_h, zone_w = max(1, h // 3), max(1, w // 3)
@@ -1330,6 +1362,8 @@ class PhotoAnalyzer:
         # --------------
         is_backlit = False
         backlit_severity = "none"
+        primary_exposure = None
+        backlit_severe, backlit_moderate, backlit_limit = SCORING["backlit_ratios"]
 
         if faces and len(faces) > 0 and color_image is not None:
             # 计算最大人脸的亮度 vs 背景亮度
@@ -1338,40 +1372,22 @@ class PhotoAnalyzer:
             face_region = gray_image[fy:fy+fh, fx:fx+fw]
             if face_region.size > 0:
                 face_bright = float(face_region.mean())
+                primary_exposure = self._clip_verdict(clip_stats(face_region))
                 # 背景 = 除去人脸区域的其余部分
                 bg_mask = np.ones_like(gray_image, dtype=np.uint8) * 255
                 cv2.rectangle(bg_mask, (fx, fy), (fx+fw, fy+fh), 0, -1)
                 bg_bright = float(cv2.mean(gray_image, mask=bg_mask)[0])
 
-                if bg_bright > 0 and face_bright / bg_bright < BACKLIT_FACE_BG_RATIO:
+                if bg_bright > 0 and face_bright / bg_bright < backlit_limit:
                     is_backlit = True
-                    if face_bright / bg_bright < 0.35:
+                    if face_bright / bg_bright < backlit_severe:
                         backlit_severity = "severe"
-                    elif face_bright / bg_bright < 0.50:
+                    elif face_bright / bg_bright < backlit_moderate:
                         backlit_severity = "moderate"
                     else:
                         backlit_severity = "mild"
 
-        # 曝光判定
-        th_sh = self.th["shadow_clip_th"]
-        th_hl = self.th["highlight_clip_th"]
-        verdict, severity = "normal", "none"
-
-        if is_backlit:
-            # 逆光人像不按普通欠曝处理，至多标记 mild
-            verdict, severity = "backlit", backlit_severity
-        elif shadow_clip > th_sh * 8:
-            verdict, severity = "underexposed", "severe"
-        elif shadow_clip > th_sh * 4:
-            verdict, severity = "underexposed", "moderate"
-        elif shadow_clip > th_sh:
-            verdict, severity = "underexposed", "mild"
-        elif highlight_clip > th_hl * 8:
-            verdict, severity = "overexposed", "severe"
-        elif highlight_clip > th_hl * 4:
-            verdict, severity = "overexposed", "moderate"
-        elif highlight_clip > th_hl:
-            verdict, severity = "overexposed", "mild"
+        verdict, severity = ("backlit", backlit_severity) if is_backlit else self._clip_verdict(pixels)
 
         # 二级判定：多区域捕捉
         dark_zones = sum(1 for m in zone_means if m < 40)
@@ -1383,8 +1399,9 @@ class PhotoAnalyzer:
 
         return {
             "exposure_score": score,
-            "shadow_clip_pct": round(shadow_clip, 4),
-            "highlight_clip_pct": round(highlight_clip, 4),
+            "shadow_clip_pct": shadow_clip,
+            "highlight_clip_pct": highlight_clip,
+            "primary_exposure": primary_exposure,
             "zone_brightness": [round(m, 1) for m in zone_means],
             "verdict": verdict,
             "severity": severity,
@@ -1392,6 +1409,16 @@ class PhotoAnalyzer:
         }
 
     # ---- 空镜检测 ----
+
+    def _clip_verdict(self, pixels):
+        levels = ("none", "mild", "moderate", "severe")
+        shadow = exposure_severity(pixels["shadow"], self.th["shadow_clip_th"])
+        highlight = exposure_severity(pixels["highlight"], self.th["highlight_clip_th"])
+        if shadow == highlight == "none":
+            return "normal", "none"
+        shadow_key = levels.index(shadow), pixels["shadow"] / self.th["shadow_clip_th"]
+        highlight_key = levels.index(highlight), pixels["highlight"] / self.th["highlight_clip_th"]
+        return ("underexposed", shadow) if shadow_key >= highlight_key else ("overexposed", highlight)
 
     def _detect_empty_scene(self, gray_image, *, full_lap_var):
         """使用 Canny 边缘密度检测空镜（无明显主体）。"""
@@ -1566,8 +1593,11 @@ class PhotoAnalyzer:
         top_third = float(np.mean(gray[:h // 3, :]))
         bottom_third = float(np.mean(gray[2 * h // 3:, :]))
 
-        # 灰度标准差
+        # Use a histogram to get a robust contrast span without sorting every pixel.
         gray_std = float(np.std(gray))
+        histogram = cv2.calcHist([gray], [0], None, [256], [0, 256]).ravel().cumsum()
+        p05, p95 = histogram.searchsorted((gray.size * .05, gray.size * .95))
+        gray_span = int(p95 - p05)
 
         # 人脸面积分析
         face_count = len(faces)
@@ -1603,16 +1633,16 @@ class PhotoAnalyzer:
                 confidence = min(0.9, 0.5 + max_face_ratio / 20)
             elif max_face_ratio >= SOFT_PORTRAIT_RANGE[0]:
                 lo, hi = SOFT_PORTRAIT_RANGE
-                blend_alpha = (max_face_ratio - lo) / (hi - lo)
+                blend_alpha = (hi - max_face_ratio) / (hi - lo)
                 content_type = "portrait"
-                blend_type = "casual_portrait"
+                blend_type = "group_photo"
                 confidence = 0.55 + blend_alpha * 0.2
             elif max_face_ratio >= SOFT_GROUP_RANGE[1]:
                 content_type = "group_photo"
                 confidence = 0.6 + max_face_ratio / 20
             elif max_face_ratio >= SOFT_GROUP_RANGE[0]:
                 lo, hi = SOFT_GROUP_RANGE
-                blend_alpha = (max_face_ratio - lo) / (hi - lo)
+                blend_alpha = (hi - max_face_ratio) / (hi - lo)
                 content_type = "group_photo"
                 blend_type = "casual_portrait"
                 confidence = 0.55 + blend_alpha * 0.15
@@ -1674,6 +1704,7 @@ class PhotoAnalyzer:
                 "top_third_bright": round(top_third, 1),
                 "bottom_third_bright": round(bottom_third, 1),
                 "gray_std": round(gray_std, 1),
+                "gray_span": gray_span,
                 "max_face_ratio": round(max_face_ratio, 2),
                 "animal_count": animal_count,
                 "max_animal_ratio": round(max_animal_ratio, 2),
@@ -1690,14 +1721,14 @@ class PhotoAnalyzer:
         当分类处于软过渡区间时，将主类型和混合类型的权重按 alpha 混合。
         """
         ct = content_type_info.get("type", "general")
-        w = list(self._CT_WEIGHTS.get(ct, self._CT_WEIGHTS["general"]))
+        w = self._CT_WEIGHTS.get(ct, self._CT_WEIGHTS["general"])
 
         blend_type = content_type_info.get("blend_type")
         blend_alpha = content_type_info.get("blend_alpha", 0)
 
         if blend_type and blend_alpha > 0:
             bw = self._CT_WEIGHTS.get(blend_type, self._CT_WEIGHTS["general"])
-            w = [int(w[i] * (1 - blend_alpha) + bw[i] * blend_alpha) for i in range(6)]
+            w = {key: w[key] * (1 - blend_alpha) + bw[key] * blend_alpha for key in DIMENSIONS}
 
         return w
 
@@ -1707,40 +1738,19 @@ class PhotoAnalyzer:
                           exposure=None, empty_scene=None, content_type=None,
                           nima_score=None, portrait_score=None, animals=None,
                           persons=None, bird_flight=None, *, tilt_penalty=0):
-        """v6.0 计算加权 AI 质量评分。
-
-        改进点：
-          A1. 全图清晰度供场景打分，主体对焦单独在 classify() 中判断
-          A2. 软分类权重混合
-          A3. 逆光保护已在曝光分析中完成
-          A4. 自适应闭眼阈值（在 classify() 中）
-          A5. 低饱和色彩保护
-          B.  NIMA 美学模型融合
-          C.  升级构图分已在 _composition_score() 中完成
-          D.  人像专项评分（PortraitScorer）增强 face_score
-          E.  动物专项评分替代 face_score（animal/people_animal 类型）
-        """
+        """Score rule-based quality and expose optional aesthetics separately."""
         th = self.th
         ct = (content_type or {}).get("type", "general")
         ctf = (content_type or {}).get("features", {})
 
         # 方案 A: 软分类混合权重
         w = self._get_blended_weights(content_type or {})
-        w_sharp, w_bright, w_face, w_comp, w_color, w_contrast = w
+        w_sharp, w_bright, w_face, w_comp, w_color, w_contrast = (w[name] for name in DIMENSIONS)
 
-        # ---- 清晰度子分 ----
-        if sharpness >= th["sharp_40"]:
-            sharp_score = w_sharp
-        elif sharpness >= th["sharp_35"]:
-            sharp_score = int(w_sharp * 0.85)
-        elif sharpness >= th["sharp_28"]:
-            sharp_score = int(w_sharp * 0.65)
-        elif sharpness >= th["sharp_18"]:
-            sharp_score = int(w_sharp * 0.40)
-        elif sharpness >= th["sharp_8"]:
-            sharp_score = int(w_sharp * 0.20)
-        else:
-            sharp_score = 0
+        sharp_thresholds = ("sharp_40", "sharp_35", "sharp_28", "sharp_18", "sharp_8")
+        sharp_fraction = next((fraction for key, fraction in zip(sharp_thresholds, SCORING["sharpness_fractions"])
+                               if sharpness >= th[key]), 0)
+        sharp_score = w_sharp * sharp_fraction
 
         # ---- 亮度子分 ----
         if th["bright_20_lo"] <= brightness <= th["bright_20_hi"]:
@@ -1803,8 +1813,12 @@ class PhotoAnalyzer:
             else:
                 face_quality_raw = 10
 
-            # 2) 眼睛开合分 (0-100) → Open/Partial/Closed
-            if face_eye >= th.get("eye_open_th", 35):
+            # Explicit portrait states are independent of the old numeric eye score.
+            if self.profile == "portrait" and any("portrait_eye_state" in face for face in faces):
+                states = {face.get("portrait_eye_state", "unknown") for face in main_faces(faces)}
+                eye_state_label = states.pop() if len(states) == 1 else "review"
+                eye_raw = {"open": 100, "closed": 15}.get(eye_state_label, 60)
+            elif face_eye >= th.get("eye_open_th", 35):
                 eye_raw = 100
                 eye_state_label = "open"
             elif face_eye >= th.get("eye_partial_th", 20):
@@ -1903,34 +1917,23 @@ class PhotoAnalyzer:
         sat_mean = ctf.get("sat_mean", 50)
         sat_std = ctf.get("sat_std", 20)
         gray_std = ctf.get("gray_std", 30)
+        gray_span = ctf.get("gray_span", min(255, gray_std * 3.29))
 
         color_raw = sat_std * 0.6 + min(sat_mean, 80) * 0.4
         color_norm = min(100, max(0, color_raw)) / 100.0
         color_score = int(w_color * color_norm)
 
         # 低饱和风格保护：刻意低饱和（高对比度 + 低饱和）→ 色彩分不低于 50%
-        if sat_mean < LOW_SAT_MEAN_TH and gray_std > LOW_SAT_GRAYSTD_TH:
+        if sat_mean < SCORING["low_saturation_max"] and gray_std > SCORING["low_saturation_gray_min"]:
             color_score = max(color_score, int(w_color * 0.5))
 
         # ---- 对比度分 ----
-        contrast_norm = min(1.0, max(0.0, gray_std / 80.0))
+        contrast_norm = min(1.0, max(0.0, gray_span / SCORING["contrast_span"]))
         contrast_score = int(w_contrast * contrast_norm)
 
-        # ---- 汇总 ----
-        rule_total = max(0, sharp_score + bright_score + face_score +
-                         comp_sub + color_score + contrast_score - exp_penalty)
-
-        # ---- 方案 B: NIMA 美学模型融合 ----
-        if nima_score is not None and 0 <= nima_score <= 100:
-            # 主体类更依赖美学模型（表情/光影/构图），场景类更依赖规则
-            if ct in ("portrait", "group_photo", "casual_portrait", "animal", "people_animal"):
-                nima_weight = 0.45
-            elif ct in ("landscape", "architecture", "macro", "night"):
-                nima_weight = 0.35
-            else:
-                nima_weight = 0.30
-
-            rule_total = int(rule_total * (1 - nima_weight) + nima_score * nima_weight)
+        components = dict(zip(DIMENSIONS, (sharp_score, bright_score, face_score, comp_sub,
+                                             color_score, contrast_score), strict=True))
+        valid_nima = isinstance(nima_score, (int, float)) and 0 <= nima_score <= 100
 
         # ---- v5.1: 奖励/惩罚机制（参考筛图魔方）----
         bonus_penalty = 0
@@ -1938,7 +1941,7 @@ class PhotoAnalyzer:
 
         # 清晰度奖励/惩罚（基于原始 sharpness Laplacian 方差值）
         if sharpness >= th.get("sharp_bonus_th", 400):
-            b = (sharpness - th["sharp_bonus_th"]) * 0.015
+            b = min(SCORING["adjustment_limit"], (sharpness - th["sharp_bonus_th"]) * 0.015)
             bonus_penalty += b
             bonus_detail["sharp_bonus"] = round(b, 2)
         elif sharpness < th.get("sharp_penalty_th", 45):
@@ -1973,9 +1976,10 @@ class PhotoAnalyzer:
             bonus_penalty -= p
             bonus_detail["exposure_penalty"] = round(p, 2)
 
-        rule_total = int(rule_total + bonus_penalty)
-
-        total = min(100, max(0, rule_total))
+        limit = SCORING["adjustment_limit"]
+        adjustment = max(-limit, min(limit, bonus_penalty))
+        base = sum(components.values())
+        total = min(100, max(0, round(base * (100 - limit) / 100 - exp_penalty + adjustment)))
 
         return {
             "sharpness_score": sharp_score,
@@ -1983,12 +1987,17 @@ class PhotoAnalyzer:
             "face_score": face_score,
             "composition_score_sub": comp_sub,
             "tilt_penalty": tilt_penalty,
-            "weights_used": dict(zip(("sharpness", "brightness", "face", "composition", "color", "contrast"), w)),
+            "weights_used": w,
+            "scoring_version": THRESHOLDS_CACHE_KEY,
+            "rule_subtotal": round(base, 2),
+            "score_adjustment": round(adjustment, 2),
+            "contribution_pct": {name: round(value / base * 100, 1) if base else 0
+                                 for name, value in components.items()},
             "color_score": color_score,
             "contrast_score": contrast_score,
             "content_type": ct,
-            "nima_score": round(nima_score, 1) if nima_score is not None else None,
-            "nima_weight": nima_weight if nima_score is not None else 0,
+            "nima_score": round(nima_score, 1) if valid_nima else None,
+            "nima_weight": 0,
             "portrait_detail": portrait_detail,
             "animal_detail": animal_detail,
             "eye_state": eye_state_label,
@@ -2000,29 +2009,8 @@ class PhotoAnalyzer:
 
     # ---- v7.0: 缺陷优先级联级分类 ----
 
-    @staticmethod
-    def _compute_stars(ai_score):
-        """将 AI 总分映射为 1-5 星评级。"""
-        if ai_score >= 80:
-            return 5
-        elif ai_score >= 65:
-            return 4
-        elif ai_score >= 50:
-            return 3
-        elif ai_score >= 35:
-            return 2
-        else:
-            return 1
-
     def _compute_category(self, result, focus=None):
-        """v8.0 缺陷优先级联级分类：闭眼/模糊/严重曝光 → 直接废片。
-
-        优先级：blurred > closed_eyes > severe_overexposed > severe_underexposed
-                > overexposed > underexposed > empty > poor > selected
-
-        Returns:
-            (category: str, stars: int|None)
-        """
+        """Resolve defects before rating. The wildlife grade hint is independent of XMP."""
         th = self.th
         ai = result.get("ai_score", 0)
         faces = result.get("faces", [])
@@ -2041,7 +2029,6 @@ class PhotoAnalyzer:
         portrait = self.profile == "portrait"
         if portrait:
             primary_faces = main_faces(faces)
-            main = primary_faces[0]
 
         # ---- 2. closed_eyes（闭眼 → 废片）----
         # v8.0: 降低门槛 — OCEC 判定闭眼即命中，不要求 high consensus
@@ -2056,42 +2043,27 @@ class PhotoAnalyzer:
                 if f.get("ocec_is_closed") or f.get("eye_score", 100) < th.get("face_eye_severe", 8):
                     return ("closed_eyes", None)
 
-        # ---- 3. severe overexposed（严重过曝 → 废片）----
-        bright_ratio = result.get("bright_ratio", 0)
-        if portrait and main.get("face_brightness", 128) >= 247:
-            return ("severe_overexposed", None)
-        if not portrait and not wildlife and (bright_ratio > th["highlight_clip_th"]
-                or (exp.get("verdict") == "overexposed"
-                    and exp.get("severity") == "severe")):
-            return ("severe_overexposed", None)
+        is_raw = result.get("is_raw", False)
+        if is_raw:
+            primary = main_faces(faces) if faces else []
+            if result.get("raw_exposure") or review_direction(result, th, primary[0] if primary else None):
+                return ("exposure_review", None)
 
-        # ---- 4. severe underexposed（死黑 → 废片）----
-        dark_ratio = result.get("dark_ratio", 0)
-        if portrait and main.get("face_brightness", 128) <= 12:
-            return ("severe_underexposed", None)
-        if not portrait and not wildlife and (dark_ratio > th["shadow_clip_th"]
-                or (exp.get("verdict") == "underexposed"
-                    and exp.get("severity") == "severe")):
-            return ("severe_underexposed", None)
+        if not is_raw:
+            verdict, severity = exp.get("verdict"), exp.get("severity")
+            if faces and exp.get("primary_exposure"):
+                verdict, severity = exp["primary_exposure"]
+            if verdict in ("overexposed", "underexposed") and severity in ("moderate", "severe"):
+                if wildlife:
+                    return ("exposure_review", None)
+                return (f"severe_{verdict}" if severity == "severe" else verdict, None)
 
         if wildlife:
             if focus_status == "sharp":
-                return ("selected", 5 if focus["excellent"] and ai >= th["grade_a"] else 4)
+                return ("selected", 5 if focus.get("excellent") and ai >= th["grade_a"] else 4)
             return ("focus_review", None)
 
-        # ---- 5. overexposed（过曝 → C 级）----
-        if not portrait and (result["brightness"] > th["bright_flag"]
-                or (exp.get("verdict") == "overexposed"
-                    and exp.get("severity") == "moderate")):
-            return ("overexposed", None)
-
-        # ---- 6. underexposed（欠曝 → C 级）----
-        if not portrait and (result["brightness"] < th["dark_flag"]
-                or (exp.get("verdict") == "underexposed"
-                    and exp.get("severity") == "moderate")):
-            return ("underexposed", None)
-
-        if focus_status == "review" or (focus_status == "unknown" and focus["source"] != "none"):
+        if focus_status == "review" or (focus_status == "unknown" and focus.get("source") != "none"):
             return ("focus_review", None)
 
         # ---- 7. duplicates — 在 app.py 中后处理 ----
@@ -2107,8 +2079,7 @@ class PhotoAnalyzer:
             return ("poor", None)
 
         # ---- 10. selected（精选）----
-        stars = self._compute_stars(ai)
-        return ("selected", stars)
+        return ("selected", None)
 
     def classify(self, result):
         """保留主体测量和筛选结论，供批处理、复核和导出使用。"""
@@ -2116,7 +2087,9 @@ class PhotoAnalyzer:
         sensitivity = self.options.get("blur_sensitivity", "normal")
         rule = classify_wildlife_focus if self.profile in WILDLIFE_PROFILES else classify_subject_focus
         focus = {**measurement, **rule(measurement, sensitivity)}
-        classification = self._classify_result(result, focus)
+        is_raw = result.get("file") and Path(result["file"]).suffix.lower() in RAW_EXTS
+        classification = self._classify_result({**result, "is_raw": True} if is_raw else result, focus)
+        classification["stars"] = photo_rating(classification["grade"], classification["action"])
         if (result.get("ai_detail") or {}).get("tilt_penalty", 0) >= 5:
             classification["reasons"].append("画面倾斜")
         return {**classification, "subject_focus": focus}
@@ -2149,13 +2122,19 @@ class PhotoAnalyzer:
         if category == "closed_eyes":
             # 群像或活动现场的闭眼判断更容易受小脸、侧脸影响，进入复核而非硬删。
             if self.profile == "event" or result.get("face_count", 0) > 1:
-                return {"grade": "C", "action": "keep" if self.profile == "portrait" else "discard",
+                return {"grade": "C", "action": "keep",
                         "reasons": ["疑似闭眼（需复核）"], "category": "closed_eyes_review", "stars": stars}
             return {"grade": "D", "action": "discard",
                     "reasons": ["闭眼"], "category": category, "stars": stars}
         if category == "closed_eyes_review":
             group = self.profile == "portrait" and len(main_faces(result["faces"])) > 1
             reason = "多位主要人物眼睛开合待复核" if group else "主脸眼睛开合待复核"
+            return {"grade": "C", "action": "keep", "reasons": [reason],
+                    "category": category, "stars": stars}
+        if category == "exposure_review":
+            evidence = result.get("raw_exposure") or {}
+            reason = {"highlight": "RAW 高光待复核", "shadow": "RAW 暗部待复核",
+                      "mixed": "RAW 高光与暗部待复核"}.get(evidence.get("direction"), "曝光待复核")
             return {"grade": "C", "action": "keep", "reasons": [reason],
                     "category": category, "stars": stars}
         if category == "severe_overexposed":
@@ -2236,55 +2215,39 @@ class PhotoAnalyzer:
         """
         for r in results:
             if (r.get("burst_group_id") and not r.get("burst_group_best")
-                    and r.get("burst_group_kind") != "similar"
-                    and not (r.get("action") == "keep" and r.get("category") in ("focus_review", "closed_eyes_review"))):
+                    and r.get("burst_group_kind", "burst") == "burst"
+                    and not (r.get("action") == "keep" and r.get("category") in (
+                        "focus_review", "closed_eyes_review", "exposure_review"))):
                 r["technical_category"] = r.get("category", "selected")
                 r["category"] = "duplicates"
-                r["stars"] = None
+                if r.get("grade") and r.get("action"):
+                    r["stars"] = photo_rating(r["grade"], r["action"])
         return results
 
     # ---- 批量等级调整 ----
 
     def batch_adjust_grades(self, results):
-        """在每个内容类型内进行基于百分位的等级调整。
-        升级在同类中排名靠前的照片，但从不降级 A 级照片。
-        跳过小分组（每类 < 5 张照片）。
-        """
+        """Record relative standing without changing the absolute grade or decision."""
         from collections import defaultdict
         groups = defaultdict(list)
-        for r in results:
-            # 相对排名只用于无技术缺陷的照片，不能覆盖硬伤或待复核判断。
-            if r.get("grade") == "D" or r.get("category") != "selected":
+        for row in results:
+            score = row.get("ai_score")
+            if (row.get("category") == "selected" and row.get("grade") != "D"
+                    and (row.get("subject_focus") or {}).get("source") not in ("wildlife", "bird", "animal_pose")
+                    and type(score) in (int, float) and math.isfinite(score)):
+                groups[row.get("content_type", "general")].append(row)
+
+        for group in groups.values():
+            if len(group) < SCORING["batch_min_size"]:
                 continue
-            if r.get("subject_focus", {}).get("source") in ("wildlife", "bird", "animal_pose"):
-                continue  # 动物模式使用绝对对焦等级，避免批量百分位把 B 提升为 A。
-            ct = r.get("content_type", "general")
-            groups[ct].append(r)
-
-        for ct, group in groups.items():
-            if len(group) < 5:
-                continue
-            group.sort(key=lambda r: r["ai_score"], reverse=True)
-            n = len(group)
-            for rank, r in enumerate(group):
-                pct = 1.0 - (rank / max(n - 1, 1))
-                orig_grade = r.get("grade", "D")
-                r["raw_grade"] = orig_grade
-
-                if pct >= 0.80 and r["ai_score"] >= 40:
-                    new_grade = "A"
-                elif pct >= 0.55 and r["ai_score"] >= 28:
-                    new_grade = "B"
-                elif pct >= 0.25 and r["ai_score"] >= 15:
-                    new_grade = "C"
-                else:
-                    new_grade = "D"
-
-                grade_order = {"A": 4, "B": 3, "C": 2, "D": 1}
-                # 只升级，不降级
-                if grade_order.get(new_grade, 0) > grade_order.get(orig_grade, 0):
-                    r["grade"] = new_grade
-                    r["action"] = "keep" if new_grade in ("A", "B") else "discard"
-                    r["is_batch_adjusted"] = True
+            group.sort(key=lambda row: row["ai_score"], reverse=True)
+            last_score, rank = None, 0
+            for index, row in enumerate(group):
+                if row["ai_score"] != last_score:
+                    last_score, rank = row["ai_score"], index
+                percentile = 1 - rank / (len(group) - 1)
+                row["batch_percentile"] = round(percentile, 4)
+                row["batch_tier"] = next((tier for tier, low in zip("ABC", SCORING["batch_percentiles"])
+                                          if percentile >= low), "D")
 
         return results

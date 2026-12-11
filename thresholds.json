@@ -1,5 +1,5 @@
 {
-  "version": "1",
+  "version": "2",
   "presets": {
     "strict": {
       "grade_a": 62,
@@ -129,102 +129,102 @@
     }
   },
   "weights": {
-    "portrait": [
-      28,
-      8,
-      40,
-      16,
-      5,
-      3
-    ],
-    "group_photo": [
-      30,
-      12,
-      35,
-      14,
-      5,
-      4
-    ],
-    "casual_portrait": [
-      30,
-      12,
-      30,
-      16,
-      7,
-      5
-    ],
-    "animal": [
-      35,
-      12,
-      28,
-      12,
-      8,
-      5
-    ],
-    "people_animal": [
-      30,
-      12,
-      35,
-      14,
-      5,
-      4
-    ],
-    "landscape": [
-      45,
-      10,
-      0,
-      25,
-      12,
-      8
-    ],
-    "architecture": [
-      45,
-      10,
-      0,
-      25,
-      8,
-      12
-    ],
-    "night": [
-      38,
-      5,
-      0,
-      25,
-      14,
-      18
-    ],
-    "macro": [
-      50,
-      12,
-      0,
-      16,
-      15,
-      7
-    ],
-    "document": [
-      50,
-      10,
-      0,
-      12,
-      3,
-      25
-    ],
-    "flat_empty": [
-      40,
-      15,
-      0,
-      15,
-      5,
-      25
-    ],
-    "general": [
-      40,
-      12,
-      0,
-      18,
-      12,
-      18
-    ]
+    "portrait": {
+      "sharpness": 28,
+      "brightness": 8,
+      "face": 40,
+      "composition": 16,
+      "color": 5,
+      "contrast": 3
+    },
+    "group_photo": {
+      "sharpness": 30,
+      "brightness": 12,
+      "face": 35,
+      "composition": 14,
+      "color": 5,
+      "contrast": 4
+    },
+    "casual_portrait": {
+      "sharpness": 30,
+      "brightness": 12,
+      "face": 30,
+      "composition": 16,
+      "color": 7,
+      "contrast": 5
+    },
+    "animal": {
+      "sharpness": 35,
+      "brightness": 12,
+      "face": 28,
+      "composition": 12,
+      "color": 8,
+      "contrast": 5
+    },
+    "people_animal": {
+      "sharpness": 30,
+      "brightness": 12,
+      "face": 35,
+      "composition": 14,
+      "color": 5,
+      "contrast": 4
+    },
+    "landscape": {
+      "sharpness": 45,
+      "brightness": 10,
+      "face": 0,
+      "composition": 25,
+      "color": 12,
+      "contrast": 8
+    },
+    "architecture": {
+      "sharpness": 45,
+      "brightness": 10,
+      "face": 0,
+      "composition": 25,
+      "color": 8,
+      "contrast": 12
+    },
+    "night": {
+      "sharpness": 38,
+      "brightness": 5,
+      "face": 0,
+      "composition": 25,
+      "color": 14,
+      "contrast": 18
+    },
+    "macro": {
+      "sharpness": 50,
+      "brightness": 12,
+      "face": 0,
+      "composition": 16,
+      "color": 15,
+      "contrast": 7
+    },
+    "document": {
+      "sharpness": 50,
+      "brightness": 10,
+      "face": 0,
+      "composition": 12,
+      "color": 3,
+      "contrast": 25
+    },
+    "flat_empty": {
+      "sharpness": 40,
+      "brightness": 15,
+      "face": 0,
+      "composition": 15,
+      "color": 5,
+      "contrast": 25
+    },
+    "general": {
+      "sharpness": 40,
+      "brightness": 12,
+      "face": 0,
+      "composition": 18,
+      "color": 12,
+      "contrast": 18
+    }
   },
   "focus": {
     "subject": {
@@ -275,6 +275,53 @@
         11,
         23
       ]
+    }
+  },
+  "scoring": {
+    "soft_portrait_range": [
+      3.0,
+      5.0
+    ],
+    "soft_group_range": [
+      1.0,
+      2.5
+    ],
+    "backlit_ratios": [
+      0.35,
+      0.5,
+      0.6
+    ],
+    "low_saturation_max": 25,
+    "low_saturation_gray_min": 40,
+    "sharpness_fractions": [
+      1.0,
+      0.85,
+      0.65,
+      0.4,
+      0.2
+    ],
+    "batch_percentiles": [
+      0.8,
+      0.55,
+      0.25
+    ],
+    "batch_min_size": 5,
+    "clip_bounds": [
+      8,
+      247
+    ],
+    "exposure_multipliers": [
+      1,
+      4,
+      8
+    ],
+    "adjustment_limit": 5,
+    "contrast_span": 220,
+    "ratings": {
+      "A": 5,
+      "B": 4,
+      "C": 2,
+      "D": 1
     }
   }
 }

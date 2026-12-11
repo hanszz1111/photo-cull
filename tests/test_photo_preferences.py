@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from contextlib import closing
 
 import photo_preferences as preferences
 
@@ -172,14 +173,14 @@ class PreferenceTests(unittest.TestCase):
         outcome = preferences.record_pair(self.root, "bird", rows[1], rows[0], rows, "skip", blind=True)
         self.assertEqual((outcome["status"]["pairs"], outcome["status"]["groups"]), (0, {}))
         result = preferences.record_pair(self.root, "bird", rows[0], rows[1], rows, "right", blind=True)
-        with sqlite3.connect(self.root / "review_preferences.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "review_preferences.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT shown_a, result FROM blind_feedback ORDER BY recorded_at").fetchall(),
                              [(preferences.photo_key(rows[1]), "skip"), (preferences.photo_key(rows[0]), "right")])
         preferences.record_pair(self.root, "bird", rows[0], rows[1], rows, None, undo=result["undo"], blind=True)
-        with sqlite3.connect(self.root / "review_preferences.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "review_preferences.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT result FROM blind_feedback").fetchall(), [("skip",)])
         preferences.settings(self.root, reset=True)
-        with sqlite3.connect(self.root / "review_preferences.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "review_preferences.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM blind_feedback").fetchone()[0], 0)
 
     def test_api_uses_current_rows_and_profile(self):

@@ -313,7 +313,7 @@ def sigmoid(value):
 
 
 def dot(a, b):
-    return sum(left * right for left, right in zip(a, b))
+    return pref.shared_dot(a, b)
 
 
 def fit_ranker(groups, regularization=REGULARIZATION):
@@ -328,7 +328,8 @@ def fit_ranker(groups, regularization=REGULARIZATION):
         for values, target, weight in examples:
             error = (sigmoid(dot(weights, values)) - target) * weight
             for index, value in enumerate(values):
-                gradient[index] += error * value
+                if value is not None:
+                    gradient[index] += error * value
         weights = [weight - step for weight, step in zip(weights, gradient)]
         if max(map(abs, gradient)) < 1e-8:
             break
@@ -353,7 +354,9 @@ def training(groups, choices, unavailable):
             continue
         profile = group["profile"]
         training_pairs[profile].append(pairs)
-        signal = pref.summarize_signals([[x * (2 * target - 1) for x in delta] for delta, target in pairs])
+        signal = pref.summarize_signals([
+            [None if value is None else value * (2 * target - 1) for value in delta]
+            for delta, target in pairs])
         if signal is not None:
             means[profile].append(signal)
     return means, training_pairs
@@ -380,8 +383,9 @@ def predict(group, signals, pairs, weights, unavailable=()):
             candidates[photo] = {"eligible": False, "reason": "incomparable"}
         else:
             delta = pref._delta(pref._features(row), pref._features(rows[baseline]))
-            margin, agreement = pref.mean_evidence(signals, means, delta)
+            margin, agreement, votes = pref.mean_evidence(signals, means, delta)
             candidates[photo] = {"eligible": True, "mean_margin": margin, "mean_agreement": agreement,
+                                 "mean_votes": votes, "missing_features": pref.missing_features(delta),
                                  "bt_margin": sigmoid(dot(weights, delta)) - .5}
     comparable = [photo for photo in candidates if photo != baseline and candidates[photo]["eligible"]]
     directional_count = sum(any(target != .5 and any(delta) for delta, target in group_pairs)
@@ -398,7 +402,8 @@ def predict(group, signals, pairs, weights, unavailable=()):
             if mode == "mean":
                 candidates_above = [photo for photo in comparable
                                     if candidates[photo]["mean_margin"] >= pref.MIN_MARGIN
-                                    and 3 * candidates[photo]["mean_agreement"] >= 2 * count]
+                                    and candidates[photo]["mean_votes"] >= pref.MIN_GROUPS
+                                    and 3 * candidates[photo]["mean_agreement"] >= 2 * candidates[photo]["mean_votes"]]
                 score = "mean_margin"
             else:
                 score = "bt_margin"

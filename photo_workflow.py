@@ -7,6 +7,11 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, wait
 from pathlib import Path
 from xml.etree import ElementTree as ET
+from photo_thresholds import THRESHOLDS
+
+
+def photo_rating(grade, action):
+    return -1 if action == "discard" else THRESHOLDS["scoring"]["ratings"].get(grade, 0)
 
 
 def iter_analysis_jobs(executor, files, analyze, variant, limit, cancelled):
@@ -117,7 +122,7 @@ def export_sidecars(results, raw_exts, *, preview=False):
             continue
         grade = row.get("grade", "C")
         action = row.get("action", "discard")
-        rating = -1 if action == "discard" else {"A": 5, "B": 4, "C": 2, "D": 1}.get(grade, 0)
+        rating = photo_rating(grade, action)
         report["planned"] += 1
         label = "拒绝" if rating == -1 else f"{rating} 星"
         if preview:

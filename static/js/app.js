@@ -711,6 +711,12 @@ function getEffectiveAction(r) {
     return r.action || (r.grade === 'A' || r.grade === 'B' ? 'keep' : 'discard');
 }
 
+const gradeRatings = JSON.parse(document.body.dataset.photoRatings);
+
+function effectiveRating(row) {
+    return getEffectiveAction(row) === 'discard' ? -1 : gradeRatings[getEffectiveGrade(row)] || 0;
+}
+
 // ====== Shared Filter Logic ======
 function hasClosedEye(r) {
     if (r.faces?.some(f => f.portrait_eye_state)) return (r.technical_category || r.category) === 'closed_eyes';
@@ -752,21 +758,26 @@ function getFilteredResults() {
         filtered = filtered.filter(hasClosedEye);
     } else if (f === 'eyes_review') {
         filtered = filtered.filter(r => (r.technical_category || r.category) === 'closed_eyes_review');
+    } else if (f === 'exposure_review') {
+        filtered = filtered.filter(r => Boolean(r.raw_exposure)
+            || (r.technical_category || r.category) === 'exposure_review');
     } else if (f === 'needs_review') {
-        filtered = filtered.filter(r => ['focus_review', 'closed_eyes_review'].includes(r.technical_category || r.category));
+        filtered = filtered.filter(r => ['focus_review', 'closed_eyes_review', 'exposure_review']
+            .includes(r.technical_category || r.category));
     } else if (f === 'dark') {
         filtered = filtered.filter(r => (r.brightness || 128) < 15 || (r.brightness || 128) > 245);
     } else if (f === 'underexposed') {
-        filtered = filtered.filter(r => r.exposure_analysis && r.exposure_analysis.verdict === 'underexposed');
+        filtered = filtered.filter(r => r.exposure_analysis?.verdict === 'underexposed'
+            || ['shadow', 'mixed'].includes(r.raw_exposure?.direction));
     } else if (f === 'overexposed') {
-        filtered = filtered.filter(r => r.exposure_analysis && r.exposure_analysis.verdict === 'overexposed');
+        filtered = filtered.filter(r => r.exposure_analysis?.verdict === 'overexposed'
+            || ['highlight', 'mixed'].includes(r.raw_exposure?.direction));
     } else if (f === 'empty') {
         filtered = filtered.filter(r => r.empty_scene && r.empty_scene.is_empty);
     } else if (f === 'burst') {
         filtered = filtered.filter(r => r.burst_group_id);
     } else if (f === 'burst_c') {
-        filtered = filtered.filter(r => r.burst_group_id && !r.burst_group_best
-            && r.burst_group_kind !== 'similar' && getEffectiveGrade(r) === 'C');
+        filtered = filtered.filter(r => r.category === 'duplicates' && getEffectiveAction(r) === 'discard');
     } else if (f === 'other_c') {
         filtered = filtered.filter(r => getEffectiveGrade(r) === 'C' && !r.burst_group_id);
     } else if (f === 'face') {
@@ -853,7 +864,7 @@ function createGridCard(r, idx) {
     const effGrade = getEffectiveGrade(r);
     const override = state.manualOverrides[r.file];
     const overridden = !!override;
-    const isBurstBest = r.burst_group_best;
+    const isBurstBest = r.burst_group_best && r.burst_group_kind !== 'exposure_bracket';
 
     div.className = `rgrid-item grade-${effGrade}${overridden ? ' manual-override' : ''}${isBurstBest ? ' burst-best' : ''}`;
     if (state.selectedIndex === idx) div.classList.add('active');
@@ -888,16 +899,17 @@ function createGridCard(r, idx) {
     if (r.burst_group_id) {
         const burst = document.createElement('span');
         burst.className = 'rgrid-group-size';
-        burst.textContent = `${r.burst_group_size} 张同组`;
+        burst.textContent = r.burst_group_kind === 'exposure_bracket'
+            ? `${r.burst_group_size} 张疑似包围曝光` : `${r.burst_group_size} 张同组`;
         meta.appendChild(burst);
     }
 
-    // Star rating for selected photos
-    if (r.category === 'selected' && r.stars) {
+    const rating = effectiveRating(r);
+    if (rating !== 0) {
         const starsSpan = document.createElement('span');
         starsSpan.className = 'rgrid-stars';
-        starsSpan.textContent = '★'.repeat(r.stars);
-        starsSpan.title = r.stars + '/5 星';
+        starsSpan.textContent = rating < 0 ? '拒绝' : '★'.repeat(rating);
+        starsSpan.title = rating < 0 ? '导出为拒绝' : `导出为 ${rating} 星`;
         meta.appendChild(starsSpan);
     }
 
@@ -1493,6 +1505,10 @@ function renderRatingExplanation(row) {
         document.getElementById('llmResult').hidden = true;
     }
     const lines = [];
+    if (Number.isFinite(row.ai_score)) lines.push(`规则质量分 ${row.ai_score} / 100`);
+    if (Number.isFinite(detail.nima_score)) lines.push(`独立美学分 ${detail.nima_score} / 100`);
+    if (Number.isFinite(row.batch_percentile)) lines.push(`同题材批内百分位 ${Math.round(row.batch_percentile * 100)}%`);
+    if (row.grouping_reason === 'invalid_hash') lines.push('缺少有效的图像指纹，无法参与连拍分组');
     const fields = [
         ['清晰度', 'sharpness_score', 'sharpness'], ['亮度', 'brightness_score', 'brightness'],
         ['主体', 'face_score', 'face'], ['构图', 'composition_score_sub', 'composition'],
@@ -1501,7 +1517,9 @@ function renderRatingExplanation(row) {
     for (const [label, value, weight] of fields) {
         if (!Number.isFinite(detail[value])) continue;
         const max = detail.weights_used?.[weight];
-        lines.push(`${label} ${detail[value]}${Number.isFinite(max) ? ' / ' + max : ''}`);
+        const contribution = detail.contribution_pct?.[weight];
+        lines.push(`${label} ${Number(detail[value].toFixed(2))}${Number.isFinite(max) ? ' / ' + Number(max.toFixed(2)) : ''}`
+            + (Number.isFinite(contribution) && max > 0 ? ` · 占六项小计 ${contribution}%` : ''));
     }
     if (detail.tilt_penalty > 0) lines.push(`构图倾斜扣分（构图原始分） ${detail.tilt_penalty}`);
     const bonusLabels = {
@@ -1512,8 +1530,24 @@ function renderRatingExplanation(row) {
     for (const [key, value] of Object.entries(detail.bonus_detail || {})) {
         if (bonusLabels[key] && Number.isFinite(value)) lines.push(`${bonusLabels[key]} ${value}`);
     }
+    if (Number.isFinite(detail.score_adjustment)) lines.push(`实际奖罚调整 ${detail.score_adjustment}`);
     if (Number.isFinite(row.subject_focus?.detail_ratio)) {
         lines.push(`主体细节比 ${row.subject_focus.detail_ratio}`);
+    }
+    const rawExposure = row.raw_exposure;
+    if (rawExposure?.status === 'sampled') {
+        const percentages = Object.entries(rawExposure.clipped_channels)
+            .map(([channel, fraction]) => `${channel} ${(fraction * 100).toFixed(2)}%`);
+        lines.push(`RAW 抽样饱和 ${percentages.join(' · ')}`);
+        lines.push(`四个采样点均饱和 ${(rawExposure.all_sites_clipped * 100).toFixed(2)}%`);
+        if (['shadow', 'mixed'].includes(rawExposure.direction)) {
+            lines.push(`RAW 抽样近黑 ${(rawExposure.near_black_quads * 100).toFixed(2)}%，请确认提亮后的主体细节和噪声`);
+        }
+        if (Number.isFinite(rawExposure.headroom_p99_ev)) {
+            lines.push(`RAW 亮部 P99 至白点约 ${rawExposure.headroom_p99_ev.toFixed(2)} EV`);
+        }
+    } else if (rawExposure) {
+        lines.push('RAW 传感器统计不可用，请在后期检查。');
     }
     if (row.reasons?.length) lines.push(...row.reasons);
     if (!lines.length) lines.push('此项目没有保存评分细节。');
@@ -1552,12 +1586,14 @@ function updatePreviewUI(r) {
         : status === 'unknown' ? (focus.source === 'none' ? '未定位主体' : '对焦证据不足')
         : status === 'sharp' ? '主体清晰' : '';
     const eyesReview = (r.technical_category || r.category) === 'closed_eyes_review';
-    const label = eyesReview ? '眼睛开合待复核' : hasWildlifeFocus(r) ? wildlifeLabel[status] : subjectLabel;
+    const exposureReview = (r.technical_category || r.category) === 'exposure_review';
+    const label = eyesReview ? '眼睛开合待复核' : exposureReview ? (r.raw_exposure ? 'RAW 曝光待复核' : '曝光待复核')
+        : hasWildlifeFocus(r) ? wildlifeLabel[status] : subjectLabel;
     tag.hidden = !label;
     tag.textContent = label;
-    tag.dataset.status = eyesReview ? 'review' : status;
+    tag.dataset.status = eyesReview || exposureReview ? 'review' : status;
     const region = focus?.regions?.[0]?.measured_on;
-    tag.title = {eyes: '基于主脸眼区', face: '基于主脸区域', animal: '基于动物主体区域',
+    tag.title = exposureReview ? '可在评分说明查看 RAW 抽样证据' : {eyes: '基于主脸眼区', face: '基于主脸区域', animal: '基于动物主体区域',
                  person: '基于人物主体区域', eye: '方框标出眼部检测区域',
                  head: '基于头部附近的局部细节', beak: '基于喙或鼻部附近的局部细节'}[region] || '';
 
@@ -1586,9 +1622,12 @@ function updateBurstPanel(r) {
         return;
     }
     panel.style.display = '';
-    const heading = r.burst_group_kind === 'similar' ? '相似照片 · 人工比较' : '连拍组对比';
+    const bracket = r.burst_group_kind === 'exposure_bracket';
+    const heading = bracket ? '疑似包围曝光 · 保留互补帧'
+        : r.burst_group_kind === 'similar' ? '相似照片 · 人工比较' : '连拍组对比';
     const reason = {
         insufficient_samples: '学习样本不足', overlap: '已排除重复样本', incomparable: '暂无可比对焦证据',
+        missing_features: '共同可用的偏好特征不足',
         conflicting_signals: '偏好信号不一致', small_margin: '推荐差距较小', old_version: '重新分析后可用',
     }[state.preferenceDiagnostics[r.burst_group_id]];
 
@@ -1603,7 +1642,7 @@ function updateBurstPanel(r) {
     list.innerHTML = members.map(m => {
         const g = getEffectiveGrade(m);
         const isCurrent = m.file === r.file;
-        const isBest = m.burst_group_best;
+        const isBest = m.burst_group_best && !bracket;
         const favorite = state.groupFavorites.has(m.file);
         return `<button type="button" class="burst-panel-item${isCurrent ? ' active' : ''}${isBest ? ' best' : ''}" aria-pressed="${isCurrent}"
             data-burst-file="${escapeHtml(m.file)}">
@@ -2087,8 +2126,8 @@ function autoSelectBurstBest() {
     if (!state.results.length) return showToast('请先分析照片');
     let applied = 0;
     for (const r of state.results) {
-        const review = r.action === 'keep' && ['focus_review', 'closed_eyes_review'].includes(r.category);
-        if (r.burst_group_id && !r.burst_group_best && r.burst_group_kind !== 'similar'
+        const review = r.action === 'keep' && ['focus_review', 'closed_eyes_review', 'exposure_review'].includes(r.category);
+        if (r.burst_group_id && !r.burst_group_best && (r.burst_group_kind || 'burst') === 'burst'
             && !state.manualOverrides[r.file] && !review) {
             state.manualOverrides[r.file] = { grade: r.grade, action: 'discard', reason: '同组相似' };
             applied++;
